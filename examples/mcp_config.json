@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "flickerlint": {
+      "command": "flickerlint",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

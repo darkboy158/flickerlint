@@ -1,0 +1,243 @@
+"""Held frames: the picture stands still for a moment although the shot is moving.
+
+Repeats that follow a steady rhythm are not a fault. Animation is often drawn on twos or threes, and
+24 pictures a second inside a 30 or 60 fps file repeat some of them.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ..measure import Track
+
+#: How long a drawing stays on screen, on average, in known rhythms.
+_RHYTHMS = (1.0, 2.0, 3.0, 4.0, 5 / 4, 5 / 2, 3 / 2, 6 / 5, 12 / 5, 15 / 8, 15 / 4, 25 / 16, 25 / 24)
+
+
+@dataclass
+class Hold:
+    start: int  # the frame that stays
+    end: int  # last frame that repeats it
+    extra: int  # repeats beyond what the rhythm calls for
+    #: stop: motion stops and goes on. rhythm: a break in twos or threes. edge: at a cut.
+    #: sweep: only a line or a small object was crossing the picture before and after.
+    reason: str
+    before: float = 0.0
+    after: float = 0.0
+
+
+@dataclass
+class Holds:
+    holds: list[Hold] = field(default_factory=list)
+    rhythm: float = 1.0  # frames per picture
+    steady: float = 1.0  # share of the shot that keeps the rhythm
+    still: bool = False
+    slow: bool = False  # it moves, but only a little from frame to frame
+    unclear: bool = False  # too slow or too uneven to tell a repeated frame
+    repeated: np.ndarray | None = None  # True for steps that repeat the frame before
+
+
+def frame_change(track: Track, first: int, last: int) -> np.ndarray:
+    """Per step, how much the picture changed: half of it, its busy tenth, its busiest hundredth.
+
+    A small moving part in a still picture keeps the last one high, so it is not taken for a freeze.
+    A line that wipes across a moving picture lifts only the last one, so it does not hide motion.
+    """
+    p = track.plain[first + 1:last + 1].astype(np.float32).reshape(last - first, -1)
+    n = p.shape[1]
+    p = np.sort(p, axis=1)
+    return np.stack([p[:, n // 2], p[:, n - n // 10], p[:, -max(4, n // 100):].mean(1)], axis=1)
+
+
+def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
+    n = last - first
+    out = Holds(repeated=np.zeros(n, bool))
+    if n < 4:
+        return out
+    change = frame_change(track, first, last)
+    size = change[:, 2]
+    half = max(4, round(0.75 * fps))
+    # Ordinary change around each step. A high percentile still sees it on threes or fours.
+    usual = np.array([np.percentile(change[max(0, t - half):t + half + 1], 80, axis=0) for t in range(n)])
+    if usual[:, 2].max() < 1.0:
+        # Grain alone gives less than this, and so does slow motion.
+        if not _creeps(track, first, last, fps):
+            out.still = True
+            out.repeated = size < 0.05
+            return out
+        out.slow = True
+        out.repeated = (change < 0.15 * usual + 0.004).all(1)
+        fresh = change[~out.repeated, 1]
+        # Slow motion changes the picture by about the same small amount each time. Without that, a
+        # quiet frame proves nothing.
+        if len(fresh) < 4 or fresh.min() < 0.02 or np.percentile(fresh, 10) < 0.5 * np.median(fresh):
+            out.unclear = True
+            return out
+    else:
+        out.repeated = _repeats(change, usual)
+
+    starts = [0, *[t + 1 for t in range(n) if not out.repeated[t]]]  # frames that show something new
+    stay = np.diff([*starts, n + 1])
+    out.rhythm, fits = _rhythm(stay)
+    out.steady = float(fits.mean()) if len(fits) else 1.0
+    most = math.ceil(out.rhythm - 1e-6)
+    least = 0.5 * float(np.median(size[~out.repeated])) if out.slow else 1.0
+    inner = stay[1:-1]
+    # Pictures that keep changing speed (graphics that pop up and rest) have no rhythm to break.
+    lively = float((inner <= most).mean()) if len(inner) else 0.0
+    for i, long in enumerate(stay):
+        extra = int(long) - most
+        # 24 in 30 and its kin repeat at uneven places by nature, so one extra repeat is no proof.
+        if extra < (1 if out.rhythm == round(out.rhythm) else 2):
+            continue
+        a, b = starts[i], starts[i] + int(long) - 1
+        hold = Hold(first + a, first + b, extra, "stop")
+        reach = max(4, round(0.4 * fps))
+        rows_a, rows_b = slice(max(0, a - reach), a), slice(b, min(n, b + reach))  # never into the next shot
+        inside = float(size[a:b].max())
+        edge = i == 0 or i == len(stay) - 1
+        if edge:
+            rows = rows_b if i == 0 else rows_a
+            fresh = change[rows][~out.repeated[rows]]
+            # At a cut, only a camera move that starts or stops dead is odd. A still shot into which
+            # something moves is not.
+            if long >= max(4, 2 * most + 1) and len(fresh) >= 4 and _moving(size[rows], out.repeated[rows], most, least):
+                near = fresh[0] if i == 0 else fresh[-1]
+                if inside < 0.1 and np.median(fresh[:, 0]) > 0.3 and near[0] > 0.6 * np.median(fresh[:, 0]):
+                    hold.reason = "edge"
+                    out.holds.append(hold)
+            continue
+        if lively < 0.7 or not (_moving(size[rows_a], out.repeated[rows_a], most, least)
+                                and _moving(size[rows_b], out.repeated[rows_b], most, least)):
+            continue
+        moves_a, moves_b = size[rows_a][~out.repeated[rows_a]], size[rows_b][~out.repeated[rows_b]]
+        hold.before, hold.after = float(np.median(moves_a)), float(np.median(moves_b))
+        if inside > 0.35 * min(hold.before, hold.after):
+            continue
+        # A move that slows down, rests and starts again is natural. A freeze cuts off full motion.
+        if _dies_down(moves_a) or _dies_down(moves_b[::-1]):
+            continue
+        # Graphics often animate one part, rest, then animate another. A frozen shot goes on where
+        # it stopped, with the same parts moving.
+        if _same_place(track, first, rows_a, rows_b, out.repeated) < 0.35:
+            continue
+        if out.rhythm >= 1.9:
+            hold.reason = "rhythm"
+        # A wipe uncovers each part of a still picture once. In real motion the same places keep
+        # changing, in a third of the frames or more. In wipes it is about a tenth.
+        elif max(_lasting(track, first, rows_a), _lasting(track, first, rows_b)) < 0.2:
+            hold.reason = "sweep"
+        out.holds.append(hold)
+    return out
+
+
+def _repeats(change: np.ndarray, usual: np.ndarray) -> np.ndarray:
+    """Steps that show the same picture again, judged against the ordinary change around them."""
+    size = change[:, 2]
+    # Compression leaves small traces in repeated frames, live grain a little more. A part of the
+    # picture that never moves says nothing and is left out.
+    calm = (change < np.array([0.35, 0.35, 0.16]) * usual) | (usual < 0.3)
+    # Strong compression keeps repairing a few spots in a repeated frame. That is fine as long as all
+    # the rest, which was moving, stands dead still.
+    dead = (change[:, :2] < 0.12 * usual[:, :2]).all(1) & (usual[:, 1] > 0.3) & (size < 0.25 * usual[:, 2])
+    return (calm.all(1) & (size < 0.16 * usual[:, 2])) | dead | (size < 0.03)
+
+
+def _creeps(track: Track, first: int, last: int, fps: float) -> bool:
+    """True for slow motion: after a second the picture has changed much more than after one frame.
+
+    Grain makes any two frames of a still shot equally different, however far apart they are.
+    """
+    level = track.level(first, last + 1)[..., 0]
+    level = level - np.median(level, axis=(1, 2), keepdims=True)  # a change of exposure is not motion
+
+    def busy_tenth(gap: int) -> float:
+        d = np.abs(level[gap:] - level[:-gap]).reshape(len(level) - gap, -1)
+        return float(np.median(np.percentile(d, 90, axis=1)))
+
+    far = busy_tenth(min(last - first, max(2, round(fps))))
+    return far > 0.6 and far > 2 * busy_tenth(1)
+
+
+def _dies_down(moves: np.ndarray) -> bool:
+    """True if motion was already running out: at this rate the next step would be near zero."""
+    if len(moves) < 3:
+        return False
+    usual = float(np.median(moves))
+    return moves[-1] < 0.6 * usual and 2 * moves[-1] - moves[-2] < 0.2 * usual
+
+
+def _same_place(track: Track, first: int, before: slice, after: slice, repeated: np.ndarray) -> float:
+    """Share of the changing area that is the same before and after."""
+    def share(a: np.ndarray, b: np.ndarray) -> float:
+        a, b = a / (a.sum() + 1e-6), b / (b.sum() + 1e-6)
+        return float(np.minimum(a, b).sum())
+
+    def steps(rows: slice) -> np.ndarray:
+        p = track.plain[first + 1 + rows.start:first + 1 + rows.stop].astype(np.float32)
+        return p[~repeated[rows]]
+
+    a, b = steps(before), steps(after)
+    # An object that crosses the picture moves on to other places. So also compare where it stopped
+    # with where it goes on, give or take one tile.
+    near = share(_widen(a[-2:].mean(0)), _widen(b[:2].mean(0)))
+    return max(share(a.mean(0), b.mean(0)), near)
+
+
+def _widen(p: np.ndarray) -> np.ndarray:
+    """Each tile takes the largest value among itself and its neighbours."""
+    q = np.pad(p, 1)
+    return np.max([q[y:y + p.shape[0], x:x + p.shape[1]] for y in range(3) for x in range(3)], axis=0)
+
+
+def _lasting(track: Track, first: int, rows: slice) -> float:
+    """In the parts that change at all, the share of frames in which they do."""
+    p = track.plain[first + 1 + rows.start:first + 1 + rows.stop].astype(np.float32)
+    busy = p > 0.25 * max(1.0, float(np.percentile(p, 95)))
+    return float(busy.sum() / (len(p) * max(1, busy.any(0).sum())))
+
+
+def _moving(size: np.ndarray, repeated: np.ndarray, most: int, least: float) -> bool:
+    """True if this side of a hold is moving at its usual rhythm."""
+    if len(size) < 3 or repeated.all():
+        return False
+    fresh = float((~repeated).mean())
+    return fresh >= 0.6 / most and float(np.median(size[~repeated])) >= least
+
+
+def _rhythm(stay: np.ndarray) -> tuple[float, np.ndarray]:
+    """The rhythm that fits most pictures, and which pictures keep it.
+
+    In a steady rhythm of r frames per picture, any j pictures in a row last j * r frames, rounded
+    up or down.
+    """
+    inner = stay[1:-1].astype(int)  # the first and last picture may be cut off
+    if len(inner) < 4:
+        return 1.0, np.ones(len(inner), bool)
+    total = np.concatenate([[0], np.cumsum(inner)])
+    best, best_score, best_fit = 1.0, -1.0, np.ones(len(inner), bool)
+    for r in _RHYTHMS:
+        # A few single repeats are not a rhythm yet.
+        if 1 < r < 1.2 and (inner == 2).sum() < 3:
+            continue
+        fit = np.ones(len(inner), bool)
+        for j in (1, 2, 3, 4, 5, 8):
+            if j > len(inner):
+                break
+            sums = total[j:] - total[:-j]
+            ok = (sums >= math.floor(j * r + 1e-6)) & (sums <= math.ceil(j * r - 1e-6))
+            if j == 1:
+                fit &= ok
+            # A longer row that does not fit has a break inside. Blame it only on its middle.
+            else:
+                bad = np.nonzero(~ok)[0] + j // 2
+                fit[bad] = False
+        score = float(fit.mean())
+        if score > best_score + 0.03:
+            best, best_score, best_fit = r, score, fit
+    if best_score < 0.5:
+        return 1.0, inner == 1
+    return best, best_fit

@@ -1,0 +1,27 @@
+# Copy to .github/workflows/ in your own project. The job stops when a clip fails.
+name: Check rendered clips
+on:
+  pull_request:
+    paths: ["renders/**"]
+permissions:
+  contents: read
+jobs:
+  flickerlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install git+https://github.com/darkboy158/flickerlint
+      # Several files give report-1.html, report-2.html and so on.
+      # Exit code 1 is a fail, 2 asks for a review and 3 means a file could not be read.
+      # Remove the "|| [ $? -eq 2 ]" part to stop on reviews too.
+      - run: flickerlint check renders/*.mp4 --html report.html || [ $? -eq 2 ]
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: flickerlint-report
+          path: report*.html

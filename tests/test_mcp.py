@@ -174,7 +174,9 @@ def test_a_changed_file_is_checked_again(tmp_path):
 
 
 @needs_mcp
-@pytest.mark.parametrize("path", ["\\\\server\\share\\a.mp4", "//server/share/a.mp4", " \\/server/a.mp4", "\\\\?\\UNC\\server\\a.mp4"])
+@pytest.mark.parametrize("path", [
+    "\\\\server\\share\\a.mp4", "//server/share/a.mp4", " \\/server/a.mp4", "\\\\?\\UNC\\server\\a.mp4",
+    *(["\\??\\UNC\\server\\share\\a.mp4", "/??/UNC/server/share/a.mp4", " \\??\\UNC\\server\\a.mp4"] if os.name == "nt" else [])])
 def test_network_paths_are_refused_before_they_are_touched(path, monkeypatch):
     monkeypatch.setattr(server.Path, "exists", lambda self: pytest.fail("the path was opened"))
     with pytest.raises(server.ToolError, match="Network paths"):
@@ -188,3 +190,14 @@ def test_a_long_video_is_refused_at_once(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_minutes", lambda path: 42.0)
     with pytest.raises(server.ToolError, match="42 minutes long"):
         server._local(str(clip))
+
+
+@needs_mcp
+def test_a_long_image_folder_is_refused_at_once(tmp_path, monkeypatch):
+    for i in range(3):
+        (tmp_path / f"a.{i:04d}.png").write_bytes(b"x")
+    assert server._minutes(tmp_path) == pytest.approx(3 / 24 / 60)
+    server._local(str(tmp_path))
+    monkeypatch.setattr(server, "MAX_MINUTES", 0)
+    with pytest.raises(server.ToolError, match="minutes long"):
+        server._local(str(tmp_path))

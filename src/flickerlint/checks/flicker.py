@@ -93,10 +93,67 @@ def _whole_frame_curve(v: ShotView, steps, change, shared, longest: int, s: Sett
     return out
 
 
+def _put_back(v: ShotView, longest: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Steps of local flicker that passed for motion: which steps, which tiles, and their real change.
+
+    On a smooth background, a patch that goes dark looks just like the picture next to it, so that half
+    of its flicker seems to be explained. When it lights up, nothing next to it looks the same. A thing
+    that really moves by is explained both when it comes and when it goes.
+    """
+    # Only where the picture around it stands still, a change on one spot can be read directly. The patch
+    # itself can seem to move when it goes dark, so the steps beside that one count as well.
+    moves = _box_mean_steps((v.track.moved[v.first + 1:v.last + 1] != 0).any(-1))
+    moves = np.pad(moves, ((1, 1), (0, 0), (0, 0)), mode="edge")
+    still = np.minimum(moves[1:-1], np.minimum(moves[:-2], moves[2:])) < 0.3
+    still = np.repeat(np.repeat(still, 2, 1), 2, 2).reshape(len(still), -1) & ~v.lost[:, None]
+    start = v.track.light(v.first, v.first + 1).reshape(1, -1)
+    found = []
+    for a in range(0, still.shape[1], 700):  # long shots in parts, to save memory
+        part = slice(a, a + 700)
+        plain = np.diff(np.concatenate([start[:, part], v.level[:, part]]), axis=0)
+        strong = np.abs(plain) > 0.5
+        clear = strong & ~v.skip[:, part] & (v.change[:, part] * np.sign(plain) > 0.7 * np.abs(plain))
+        clear &= ~v.lost[:, None]
+        hidden = strong & ~clear & still[:, part]
+        if not hidden.any():
+            continue
+        rows, tiles = np.nonzero(hidden & _between_clear(plain, strong, clear, longest))
+        found.append((rows, tiles + a, plain[rows, tiles]))
+    if not found:
+        return np.zeros(0, int), np.zeros(0, int), np.zeros(0, np.float32)
+    return tuple(np.concatenate(x) for x in zip(*found))
+
+
+def _between_clear(plain: np.ndarray, strong: np.ndarray, clear: np.ndarray, longest: int) -> np.ndarray:
+    """Steps whose neighbours the other way, before and after, are near, about as large, and clear."""
+    n, tiles = plain.shape
+    ok = np.ones(plain.shape, bool)
+    for order in (range(n), range(n - 1, -1, -1)):
+        # The latest strong step up and down: its size, or zero if it was not clear, and when it was.
+        size, when = np.zeros((2, tiles), np.float32), np.full((2, tiles), -10 * n)
+        for i, t in enumerate(order):
+            x = plain[t]
+            other = (x > 0).astype(int)  # row 0 holds steps up, row 1 steps down
+            near, at = size[other, np.arange(tiles)], when[other, np.arange(tiles)]
+            ok[t] &= (i - at <= longest) & (np.abs(x) > 0.6 * near) & (0.6 * np.abs(x) < near)
+            hit = np.nonzero(strong[t])[0]
+            size[1 - other[hit], hit] = np.where(clear[t, hit], np.abs(x[hit]), 0)
+            when[1 - other[hit], hit] = i
+    return ok
+
+
+def _box_mean_steps(x: np.ndarray) -> np.ndarray:
+    """Mean over 5 x 5 blocks around each block, for every step."""
+    p = np.pad(x.astype(np.float32), ((0, 0), (3, 2), (3, 2)), mode="edge").cumsum(1).cumsum(2)
+    return (p[:, 5:, 5:] - p[:, :-5, 5:] - p[:, 5:, :-5] + p[:, :-5, :-5]) / 25
+
+
 def _areas(v: ShotView, longest: int, s: Settings) -> list[Shake]:
+    back = _put_back(v, longest)
     steps = v.change - v.shared
     steps[v.lost] = 0
     steps[v.skip] = 0
+    steps[back[:2]] = back[2] - v.shared[back[:2]]
     curve = curve_of(steps)
     # Six times the expected jitter: grain alone almost never swings that far.
     size = np.maximum(0.55 * s.flicker_area, 6 * v.noise)
@@ -119,7 +176,7 @@ def _areas(v: ShotView, longest: int, s: Settings) -> list[Shake]:
         left[group] = False
         if len(group) < 4:  # under 0.3 percent of the picture, too small to be sure of
             continue
-        shake = _describe(v, steps, group, longest, s)
+        shake = _describe(v, back, steps, group, longest, s)
         if shake:
             out.append(shake)
     return out
@@ -151,7 +208,7 @@ def _grow(v: ShotView, steps, left, seed: int, span) -> np.ndarray:
     return group
 
 
-def _describe(v: ShotView, steps, group, longest, s: Settings) -> Shake | None:
+def _describe(v: ShotView, back, steps, group, longest, s: Settings) -> Shake | None:
     beat = steps[:, group].mean(1)
     curve = curve_of(beat[:, None])
     noise = float(np.median(v.noise[group]))
@@ -170,10 +227,10 @@ def _describe(v: ShotView, steps, group, longest, s: Settings) -> Shake | None:
     detail = float(np.median(v.uneven[a:b][:, group][big].astype(np.float32) / np.abs(x[big]))) if big.any() else 9.0
     tiles = np.stack(np.divmod(group, v.w), axis=1)
     return Shake("area", v.first + a, v.first + b, len(q) - 1, size, [v.first + k for k in q], tiles, even, detail,
-                 _fixed(v, a, b, tiles))
+                 _fixed(v, back, a, b, tiles))
 
 
-def _fixed(v: ShotView, a: int, b: int, tiles: np.ndarray) -> float:
+def _fixed(v: ShotView, back: tuple, a: int, b: int, tiles: np.ndarray) -> float:
     """How much of the change in and around the area is one pattern that gets stronger and weaker.
 
     A faulty patch or a lamp lights the same shape each time. Things that pass by, smoke and light on
@@ -183,6 +240,8 @@ def _fixed(v: ShotView, a: int, b: int, tiles: np.ndarray) -> float:
     b = min(b, a + 240)  # enough to judge, and quick for long shots
     # Tiles that were left out above are wanted here, or their gaps would look like another shape.
     steps = (v.change[a:b] - v.shared[a:b]) * ~v.lost[a:b, None]
+    rows, places, size = (x[(back[0] >= a) & (back[0] < b)] for x in back)
+    steps[rows - a, places] = size - v.shared[rows, places]
     (y0, x0), (y1, x1) = np.maximum(tiles.min(0) - 3, 0), tiles.max(0) + 4
     x = steps.reshape(-1, v.h, v.w)[:, y0:y1, x0:x1].reshape(len(steps), -1)
     power = np.linalg.svd(x, compute_uv=False) ** 2

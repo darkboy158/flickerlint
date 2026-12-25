@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from .checks.drift import find_drift
-from .checks.flash import find_flashes
+from .checks.flash import ODD, count_flashes, find_flashes, find_odd_frames
 from .checks.flicker import Shake, find_shakes
 from .checks.holds import Holds, find_holds
 from .checks.joins import Step, find_replays, find_steps_inside
@@ -139,11 +139,13 @@ class Judge:
             a, b, size = group[0].start, group[-1].end, max(f.size for f in group)
             busy.append((a, b + 1))
             word = "darker" if group[0].darker else "brighter"
-            times = "once" if len(group) == 1 else f"{len(group)} times"
+            count = count_flashes(self.track, a, b, group[0].darker, min(f.size for f in group))
+            times = "once" if count == 1 else f"{count} times"
             self._finding("flicker", REVIEW, a, b, size, s.single_flash, BRIGHT,
                           f"The whole picture gets {word} and comes back {times}. This can be a flash or lightning, "
-                          "or a faulty frame.", index, (a - 1, a, b, b + 1), flashes=len(group))
+                          "or a faulty frame.", index, (a - 1, a, b, b + 1), flashes=count)
         self._area_flicker(index, v, [x for x in shakes if x.where == "area"])
+        self._odd_frames(index, v, edits, busy)
         for x in (x for x in shakes if x.where == "texture"):
             a, b = x.start, x.end
             # In a whip pan nothing matches well, and everything would look redrawn.
@@ -154,6 +156,33 @@ class Judge:
                           "Generated texture often does this, but so do water, leaves and screens.",
                           index, (a, a + 1, a + 2, a + 3), self._region(x.tiles), pattern="texture")
         return busy
+
+    def _odd_frames(self, index: int, v: ShotView, edits, busy: list[tuple[int, int]]) -> None:
+        """Reports a large part of the picture that is something else for a moment, and adds it to ``busy``."""
+        fps = self.fps
+        groups: list[list] = []
+        for x in find_odd_frames(self.track, v.first, v.last, edits.blocked, fps):
+            if any(a <= x.end + 1 and x.start <= b for a, b in busy):
+                continue
+            if groups and x.start - groups[-1][-1].end <= round(0.5 * fps):
+                groups[-1].append(x)
+            else:
+                groups.append([x])
+        # What goes on and off all the time may already be listed as flicker of an area.
+        groups = [g for g in groups if len(g) < 3 or not any(a < g[-1].end and g[0].start < b for a, b in self.restless)]
+        for i, group in enumerate(groups):
+            a, b, x = group[0].start, group[-1].end, max(group, key=lambda x: x.share)
+            busy.append((a, b + 1))
+            if i >= MOST:
+                continue
+            more = {"more_places_not_listed": len(groups) - MOST} if i == MOST - 1 and len(groups) > MOST else {}
+            part = "Most" if x.share > 0.5 else f"About {100 * x.share:.0f} %"
+            length = "one frame" if a == b else f"{b - a + 1} frames" if len(group) == 1 else "a moment"
+            times = "" if len(group) == 1 else f", {len(group)} times"
+            self._finding("flicker", REVIEW, a, b, x.size, ODD, "% of full scale",
+                          f"{part} of the picture is different for {length} and then comes back{times}. This can be a "
+                          "faulty frame, a flash of light or something that passes quickly.",
+                          index, (a - 1, a, b, b + 1), self._region(x.tiles), pattern="odd frame", **more)
 
     def _rate(self, x: Shake) -> float:
         seconds = float(self.times[x.end] - self.times[x.start])
@@ -306,8 +335,8 @@ class Judge:
                 text = f"The picture stands still between two movements: {count}. After a wipe this is normal."
             elif x.reason == "half":
                 level = REVIEW
-                text = (f"The motion stops and goes on: {count}. It slows down before that, so this can be a rest that "
-                        "is meant.")
+                text = (f"The motion stops and goes on: {count}. It slows down on one side of the pause, so this can "
+                        "be a rest that is meant.")
             else:
                 # Even strong compression does not make slow motion stand dead still and then jump ahead.
                 sure = not h.slow or (x.extra >= 4 and x.catch_up > 2.5)
@@ -315,6 +344,12 @@ class Judge:
                 text = f"The motion stops and goes on: {count}."
                 if not sure:
                     text += " In motion this slow, compression can do that too."
+                elif not single and x.extra > 1.1 * self.fps and (x.jump < 2.5 or not x.whole):
+                    # A pause this long can be on purpose, unless the whole picture jumps ahead after it.
+                    level = REVIEW
+                    text = (f"The motion stops dead for {x.extra / self.fps:.1f} s and then goes on "
+                            f"{'from the same place' if x.jump < 2.5 else 'with a jump'}. If this pause is not meant, the "
+                            "picture froze.")
             self._finding("hold", level, x.start, x.end, x.extra, s.hold_frames, "repeated frames", text, index,
                           (x.start - 1, x.start, x.end, x.end + 1), reason=x.reason)
 

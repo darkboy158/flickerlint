@@ -94,7 +94,9 @@ def find_edits(track: Track, fps: float) -> Edits:
             if back is not None:
                 t += back + 1  # the picture comes back, so this is a flash and not a cut
                 continue
-            if gone and size[t] > 1.4 * beside:
+            # Seen from the other side: the way back out of a stray picture is no cut either.
+            again = any(_gap(small[t], small[t - 1 - k]) < 0.35 * size[t] for k in range(1, min(reach, t - 1) + 1))
+            if gone and size[t] > 1.4 * beside and not again:
                 cuts.append(t)
         t += 1
 

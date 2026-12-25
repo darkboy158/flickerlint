@@ -62,11 +62,20 @@ def find_steps_inside(v: ShotView, fps: float, s: Settings) -> list[Step]:
                 c = int(np.argmax(np.abs(v.colour[t])))
                 part = _takes_part(v.tint[t, :, c], v.shared_tint[t, :, c])
                 toward = _colour_name(*v.colour[t])
-            if part < 0.6:
+            if part < 0.6 or not _stays(v, t, side, what, line[t]):
                 continue
             out.append(Step(what, v.first + t + 1, float(size[t]), limit, toward))
             break
     return out
+
+
+def _stays(v: ShotView, t: int, side: int, what: str, step: np.ndarray) -> bool:
+    """Compares the pictures themselves before and after. Added-up steps can miss that a change went back."""
+    a, b = (v.first + x for x in (max(0, t + 1 - side), t + 1))
+    before, after = v.track.level(a, b), v.track.level(b, min(v.last + 1, b + side))
+    shift = np.median(after.mean(0) - before.mean(0), axis=(0, 1))
+    shift = shift[:1] if what == "brightness" else shift[1:]
+    return float(shift @ step) > 0.25 * float(step @ step)
 
 
 def find_replays(track: Track, blocked: np.ndarray, fps: float) -> list[tuple[int, int]]:

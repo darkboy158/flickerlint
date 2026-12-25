@@ -47,7 +47,7 @@ class ShotView:
     """The steps of one shot, flattened to steps x tiles, with untrusted values taken out."""
 
     def __init__(self, track: Track, edits: Edits, first: int, last: int):
-        self.first, self.last = first, last
+        self.track, self.first, self.last = track, first, last
         a, b = first + 1, last + 1
         n = b - a
         self.h, self.w = track.change.shape[1:]

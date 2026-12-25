@@ -7,6 +7,7 @@ The three tools only read. They open the paths they are given and write nothing.
 from __future__ import annotations
 
 import base64
+import os
 import re
 import sys
 import threading
@@ -20,7 +21,7 @@ import av
 from . import engine, report as out
 from .model import Finding, Report
 from .settings import Settings
-from .video import ReadError, read_frames
+from .video import IMAGE_FPS, IMAGE_TYPES, ReadError, _ONLY_VIDEO_FILES, read_frames
 
 try:  # Version 2 of the MCP package. Version 1 has no MCPServer.
     from mcp.server import MCPServer
@@ -92,18 +93,30 @@ def _state(path: Path) -> tuple:
 
 def _minutes(path: Path) -> float:
     """Length that the file states, or 0 if it states none or cannot be opened (the check explains that)."""
+    if path.is_dir():
+        return sum(f.suffix.lower() in IMAGE_TYPES for f in path.iterdir()) / IMAGE_FPS / 60
     try:
-        with av.open(str(path)) as box:
+        with av.open(str(path), container_options=_ONLY_VIDEO_FILES) as box:
             return (box.duration or 0) / av.time_base / 60
     except (av.FFmpegError, OSError, ValueError):
         return 0.0
 
 
+def _leaves_computer(path: str) -> bool:
+    """True for \\\\server\\share in all its spellings, such as \\\\?\\UNC\\server and \\??\\UNC\\server."""
+    if os.name == "nt":  # No list of spellings is complete, so nothing that starts with a slash is opened.
+        return re.match(r"\s*[\\/]", path) is not None
+    return re.match(r"\s*[\\/]{2}", path) is not None
+
+
 def _local(path: str) -> Path:
     # Opening \\server\share can make Windows send login data to that server, so not even exists() may run.
-    if re.match(r"\s*[\\/]{2}", path):
-        raise ToolError("Network paths are not opened. Copy the file to this computer and give its local path.")
-    p = Path(path).expanduser()
+    p = Path(path)
+    if not _leaves_computer(path):
+        p = p.expanduser()
+    if _leaves_computer(path) or _leaves_computer(str(p)):
+        raise ToolError("Network paths are not opened. Copy the file to this computer and give its full local path"
+                        + (", starting with the drive letter." if os.name == "nt" else "."))
     if not p.exists():
         raise ToolError(f"There is no file or folder at {path}. Give the full path of a local file.")
     if p.is_file():
@@ -112,9 +125,9 @@ def _local(path: str) -> Path:
         # A playlist would make FFmpeg open other files or addresses that nobody gave us.
         if head.startswith((b"#extm3u", b"ffconcat", b"[playlist]", b"<mpd", b"<?xml", b"v=0")):
             raise ToolError(f"{p.name} is a playlist or text file, not a video. Give the video file itself.")
-        if (length := _minutes(p)) > MAX_MINUTES:
-            raise ToolError(f"{p.name} is {length:.0f} minutes long. This server checks clips up to {MAX_MINUTES} minutes. "
-                            "Cut it into shots, or use the command line: flickerlint check.")
+    if (length := _minutes(p)) > MAX_MINUTES:
+        raise ToolError(f"{p.name} is {length:.0f} minutes long. This server checks clips up to {MAX_MINUTES} minutes. "
+                        "Cut it into shots, or use the command line: flickerlint check.")
     return p
 
 

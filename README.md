@@ -59,7 +59,7 @@ pip install "flickerlint[mcp] @ git+https://github.com/darkboy158/flickerlint"
 claude mcp add flickerlint -- flickerlint mcp
 ```
 
-If you installed it in a virtual environment, use the full path to `flickerlint` in the second command. The server opens local files only, and clips of up to 5 minutes.
+If you installed it in a virtual environment, use the full path to `flickerlint` in the second command. The server opens files on your own computer only, not network paths, and clips of up to 5 minutes. It writes nothing. The agent can ask to see frames of any video on the computer, so connect it only to an agent you trust.
 
 For other apps, copy [`examples/mcp_config.json`](examples/mcp_config.json). The agent gets three tools: `check_clip`, `show_finding` (returns the frames as pictures) and `compare_join`.
 
@@ -84,8 +84,8 @@ for finding in report.findings:
 
 | Check | A fault | Not a fault |
 |---|---|---|
-| Flicker | the whole picture, or one area, gets brighter and darker again and again | cuts, fades, light that changes smoothly. One single flash is a REVIEW |
-| Held frames | the picture stops and jumps on while the shot is moving | animation on twos or threes, 24 fps inside a 30 or 60 fps file, still shots, a camera that slows to a rest |
+| Flicker | the whole picture, or one area, gets brighter and darker again and again | cuts, fades, light that changes smoothly. One single flash, or a frame that is partly something else, is a REVIEW |
+| Held frames | the picture stops while the shot is moving. A stop of more than about a second is a REVIEW, because it may be meant, unless the whole picture jumps ahead after it | animation on twos or threes, 24 fps inside a 30 or 60 fps file, still shots, a camera that slows to a rest |
 | Drift | brightness, colour or contrast slides away over a shot | reported as REVIEW, because a slow light change may be meant |
 | Joins and loops | with `join` and `loop`: a step in brightness, colour or motion, or repeated frames | a clean continuation |
 
@@ -101,19 +101,23 @@ The benchmark in [`bench/`](bench) draws 125 short clips: 65 with a total of 67 
 |---|---|---|
 | Planted faults found | 65 of 67 | 23 of 67 |
 | Harmless clips marked FAIL | 1 of 60 | 32 of 60 |
-| Harmless clips marked REVIEW | 7 of 60 | not used |
+| Harmless clips marked REVIEW | 8 of 60 | not used |
 
-Of the 65 faults found, 40 were a FAIL and 25 a REVIEW. Counted the same way, 8 of the 60 harmless clips were flagged. The false FAIL was a lightning clip. The two missed faults were both texture flicker ("boiling"), of medium strength. The simple check is a short script of our own ([`baseline.py`](bench/baseline.py)), not another tool.
+Of the 65 faults found, 40 were a FAIL and 25 a REVIEW. Counted the same way, 9 of the 60 harmless clips were flagged. The false FAIL was a lightning clip. The two missed faults were both texture flicker ("boiling"), of medium strength. The simple check is a short script of our own ([`baseline.py`](bench/baseline.py)), not another tool.
 
-**These clips are no longer unseen.** The first run, on December 25, 2026, gave the same 65 of 67, with 2 false FAILs and 4 false REVIEWs. After that run the engine was changed, because a review with other clips showed that smooth camera moves were wrongly marked as frozen. The table shows the run after that change.
+**These clips are no longer unseen.** The first run, on December 25, 2026, gave the same 65 of 67, with 2 false FAILs and 4 false REVIEWs. After that run the engine was changed twice, because reviews with other clips showed that it marked smooth camera moves as frozen, and that it missed most freezes longer than about a second. The table shows the run after the second change.
 
-Smooth moves are still a weak spot. On 27 harmless camera moves that slow down and speed up, 5 were still marked FAIL and 11 REVIEW. Before the change it was 15 FAILs.
+**A drawing is not a real AI video.** These clips show that the tool can handle these patterns. They do not show how often it is right on real clips. The clips used for tuning also came from the same drawing code. In an earlier batch of 44 drawn faults with random settings, it found 36, and only 5 of the 10 stuck-frame faults among them.
+
+Smooth moves are still a weak spot. On 27 harmless camera moves that slow down and speed up, 3 were still marked FAIL and 12 REVIEW. In the first version it was 15 FAILs. Slow zooms can also get a REVIEW for drift. The scripts for these 27 moves and for the batch of 44 are not in this repository.
 
 ### On real AI video
 
 We ran it on 33 of the author's own AI renders, mostly made with Wan. It passed 28 and marked 5 for review: two sudden drops in brightness, two slow shifts toward blue, and one flickering area. We confirmed the drops and the shifts by measuring the pixels separately. One of these clips had been wrongly marked FAIL before the engine change, so they are not a clean test either.
 
-For 17 of the clips, we wrote down the faults we could see before running the tool. Five had a visible jump. flickerlint marked two of those five, and **it missed the other three**. In those, people are replaced or two takes blend into each other over a few frames. Several clips it passed also had melting limbs or people who vanish, which it does not check. We cannot publish these clips.
+For 17 of the clips, the AI assistant that helped build the tool wrote down the faults it could see in film strips, before the tool was run. Five had a visible jump. flickerlint marked two of those five, and **it missed the other three**. In those, people are replaced or two takes blend into each other over a few frames. Several clips it passed also had melting limbs or people who vanish, which it does not check. We cannot publish these clips.
+
+We also planted freezes in 32 of these renders, at the middle of each clip. It reported 29 of 32 freezes of 2 seconds, 29 of 32 of 1.5 seconds, and 31 of 32 where half a second was frozen and the shot then jumped ahead. All of these were a REVIEW, not a FAIL. The three clips it missed show the same camera move, which turns round exactly there, so the picture was already at rest. The unchanged clips gave no freeze reports.
 
 So use it to find problems faster, not to approve a shot.
 
@@ -124,10 +128,12 @@ Run it yourself with `python -m bench.run --set holdout`.
 - Faint, irregular flicker of about 1 to 1.5 percent, one slow dip in brightness, and flicker during very fast camera moves
 - Joins inside one file that are spread over several frames, for example by frame interpolation
 - Wobbling outlines, objects that change shape, and a camera that jerks
-- Faults in very small areas, under about 0.3 percent of the picture
+- Flicker in small areas. With a still camera and swings of 4 to 6 percent, it found nearly every patch of about 1.4 percent of the picture or more in our tests, and about half to three quarters at 0.6 percent. Under about 0.3 percent it finds nothing
+- A faulty frame that changes less than about 15 percent of the picture, and two frames in the wrong order
+- Long freezes in very slow moves, in nearly flat pictures, or at the moment a camera move turns round
 - Many stuck frames in slow, shaky or grainy shots, or with strong compression. In our hardest tests it missed about half
 - Frames that play twice inside one file: it found 20 of 50 in our own test, and those get a REVIEW
-- A cut-off `.ts` or raw stream, because these files do not store their length. Damage in the middle of a file is only listed under "Not measured"
+- A cut-off `.ts`, `.avi` or raw stream. It may only say that the file is damaged, and an `.mp4` that lost its last few frames may get no note at all. Damage in the middle of a file is only listed under "Not measured"
 
 ### Speed
 

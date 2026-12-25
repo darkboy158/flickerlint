@@ -24,11 +24,13 @@ class Hold:
     extra: int  # repeats beyond what the rhythm calls for
     #: stop: motion stops and goes on. rhythm: a break in twos or threes. edge: at a cut.
     #: sweep: only a line or a small object was crossing the picture before and after.
-    #: ease: motion slows to a rest and speeds up again. half: it slows down before, or not quite clearly.
+    #: ease: motion slows to a rest and speeds up again. half: only on one side, or not quite clearly.
     reason: str
     before: float = 0.0
     after: float = 0.0
     catch_up: float = 0.0  # the first step after it, compared with the usual one
+    jump: float = 0.0  # the same for the distance moved, which keeps growing with speed
+    whole: bool = True  # False if only a part of the picture was moving
 
 
 @dataclass
@@ -67,9 +69,12 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
     half = max(4, round(0.75 * fps))
     # Ordinary change around each step. A high percentile still sees it on threes or fours.
     usual = np.array([np.percentile(change[max(0, t - half):t + half + 1], 80, axis=0) for t in range(n)])
+    pace, light = _pace(track, first, last)
+    # A long stop fills that stretch, and then nothing in it is smaller than usual.
+    stood = _stands(track, first, last, pace, fps)
     if usual[:, 2].max() < 1.0:
         # Grain alone gives less than this, and so does slow motion.
-        if not _creeps(track, first, last, fps):
+        if not _creeps(track, first, last, fps, stood):
             out.still = True
             out.repeated = size < 0.05
             return out
@@ -84,13 +89,15 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
     else:
         out.repeated = _repeats(change, usual)
 
+    for a, b in stood:
+        out.repeated[a:b] = True
+
     starts = [0, *[t + 1 for t in range(n) if not out.repeated[t]]]  # frames that show something new
     stay = np.diff([*starts, n + 1])
     out.rhythm, fits = _rhythm(stay)
     out.steady = float(fits.mean()) if len(fits) else 1.0
     most = math.ceil(out.rhythm - 1e-6)
-    least = 0.5 * float(np.median(size[~out.repeated])) if out.slow else 1.0
-    pace, light = _pace(track, first, last)
+    half_usual = 0.5 * float(np.median(size[~out.repeated])) if not out.repeated.all() else 1.0
     inner = stay[1:-1]
     # Pictures that keep changing speed (graphics that pop up and rest) have no rhythm to break.
     lively = float((inner <= most).mean()) if len(inner) else 0.0
@@ -105,6 +112,9 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
         rows_a, rows_b = slice(max(0, a - reach), a), slice(b, min(n, b + reach))  # never into the next shot
         inside = float(size[a:b].max())
         edge = i == 0 or i == len(stay) - 1
+        # Between two moves, a long stop is clear enough even if the moves are slow.
+        long_stop = any(p < b and a < q for p, q in stood)
+        least = half_usual if out.slow or long_stop else 1.0
         if edge:
             rows = rows_b if i == 0 else rows_a
             fresh = change[rows][~out.repeated[rows]]
@@ -112,7 +122,8 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
             # something moves is not.
             if long >= max(4, 2 * most + 1) and len(fresh) >= 4 and _moving(size[rows], out.repeated[rows], most, least):
                 near = fresh[0] if i == 0 else fresh[-1]
-                if inside < 0.1 and np.median(fresh[:, 0]) > 0.3 and near[0] > 0.6 * np.median(fresh[:, 0]):
+                plain = inside < 0.1 and np.median(fresh[:, 0]) > 0.3 and near[0] > 0.6 * np.median(fresh[:, 0])
+                if plain or _stops_dead(change, pace, a, b, rows, out.repeated, fps):
                     hold.reason = "edge"
                     out.holds.append(hold)
             continue
@@ -121,7 +132,9 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
             continue
         moves_a, moves_b = size[rows_a][~out.repeated[rows_a]], size[rows_b][~out.repeated[rows_b]]
         hold.before, hold.after = float(np.median(moves_a)), float(np.median(moves_b))
-        if inside > 0.35 * min(hold.before, hold.after):
+        # A long stop that has slow steps at its ends may be a rest, so it can only be a review.
+        one_sided = inside > 0.35 * min(hold.before, hold.after)
+        if one_sided and not long_stop:
             continue
         # Where the light changes more than the picture moves, a pulse that turns round looks like a stop.
         # Then the motion alone has to stand still.
@@ -132,8 +145,13 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
         # moment. A freeze cuts off motion that was not about to stop.
         into = _eases(pace[rows_a][~out.repeated[rows_a]], pace[a:b], fps)
         away = _eases(pace[rows_b][~out.repeated[rows_b]][::-1], pace[a:b][::-1], fps)
+        # A long stop that cuts off the motion on one side stays worth a look.
         if into + away < 4 and (_dies_down(moves_a) or _dies_down(moves_b[::-1])):
-            continue
+            speeds = [pace[rows][~out.repeated[rows]] for rows in (rows_a, rows_b)]
+            dead = [ease == 0 and v[k] > 0.8 * np.median(v) for ease, v, k in ((into, speeds[0], -1), (away, speeds[1], 0))]
+            one_sided = long_stop and any(dead)
+            if not one_sided:
+                continue
         # Graphics often animate one part, rest, then animate another. A frozen shot goes on where
         # it stopped, with the same parts moving.
         if _same_place(track, first, rows_a, rows_b, out.repeated) < 0.35:
@@ -148,7 +166,7 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
             hold.reason = "ease"
         # Compression needs a few frames to catch up after a freeze, which looks like easing away. So
         # only motion that also slows down before the pause counts in its favour.
-        elif into and into + away >= 2 and hold.reason == "stop":
+        elif (one_sided or into and into + away >= 2) and hold.reason == "stop":
             hold.reason = "half"
         elif hold.reason == "stop" and extra >= 3 and not away:
             # Compression repairs a frozen picture bit by bit, which moves far less than the shot does.
@@ -158,8 +176,78 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
                 hold.end += 1
                 hold.extra += 1
         hold.catch_up = float(size[min(hold.end - first, n - 1)] / max(hold.after, 1e-6))
+        hold.whole = bool(np.median(change[rows, 0]) >= 0.04)
+        hold.jump = float(pace[b] / max(np.median(pace[rows_b][~out.repeated[rows_b]]), 1e-6))
         out.holds.append(hold)
     return out
+
+
+def _stands(track: Track, first: int, last: int, pace: np.ndarray, fps: float) -> list[tuple[int, int]]:
+    """Runs of steps, about a second or longer, in which the picture stays on the same spot.
+
+    Slow motion also has small steps, but they add up: after half a second the picture is somewhere
+    else. In a stop it is where it was, apart from grain and compression.
+    """
+    n = last - first
+    gap = max(4, round(0.5 * fps))
+    if n < 2 * gap:
+        return []
+    level = track.light(first, last + 1).reshape(n + 1, -1)
+
+    def apart(k: int) -> np.ndarray:
+        def part(rows: slice) -> np.ndarray:
+            d = level[rows.start + k:rows.stop + k] - level[rows]
+            return np.abs(d - np.median(d, axis=1, keepdims=True)).mean(1)
+        return in_parts(n + 1 - k, part)
+
+    step, far = apart(1), apart(gap)
+    near = np.array([np.median(step[t:t + gap]) for t in range(len(far))])
+    same = far < 2 * near + 0.03
+    out = []
+    t = 0
+    while t < len(same):
+        if not same[t]:
+            t += 1
+            continue
+        end = t
+        while end < len(same) and same[end]:
+            end += 1
+        a, b = t, end - 1 + gap  # steps a to b - 1
+        t = end
+        # The motion next to it says how small the steps have to be.
+        inside = float(np.median(pace[a:b]))
+        beside = np.r_[pace[max(0, a - gap):a], pace[b:b + gap]]
+        if not len(beside) or inside > 0.25 * np.percentile(beside, 60):
+            continue
+        limit = max(3 * inside, 0.25 * float(np.percentile(beside, 60)))
+        while a < b and pace[a] > limit:
+            a += 1
+        while b > a and pace[b - 1] > limit:
+            b -= 1
+        while a > 0 and pace[a - 1] <= limit:
+            a -= 1
+        while b < n and pace[b] <= limit:
+            b += 1
+        if b - a >= 0.8 * fps:
+            out.append((a, b))
+    return out
+
+
+def _stops_dead(change: np.ndarray, pace: np.ndarray, a: int, b: int, rows: slice, repeated: np.ndarray,
+                fps: float) -> bool:
+    """True if a move of the whole picture is cut off by half a second or more of standing still.
+
+    This also works on smooth pictures, where half of the tiles hardly change in a move.
+    """
+    if b - a < 0.45 * fps:
+        return False
+    moves, whole = pace[rows][~repeated[rows]], float(np.median(change[rows][~repeated[rows], 0]))
+    if whole < 0.04 or whole < 5 * np.median(change[a:b, 0]) or np.median(pace[a:b]) > 0.1 * np.median(moves):
+        return False
+    rest = pace[a:b]
+    if rows.start >= b:
+        moves, rest = moves[::-1], rest[::-1]
+    return bool(moves[-1] > 0.6 * np.median(moves)) and _eases(moves, rest, fps) == 0
 
 
 def _repeats(change: np.ndarray, usual: np.ndarray) -> np.ndarray:
@@ -174,7 +262,7 @@ def _repeats(change: np.ndarray, usual: np.ndarray) -> np.ndarray:
     return (calm.all(1) & (size < 0.16 * usual[:, 2])) | dead | (size < 0.03)
 
 
-def _creeps(track: Track, first: int, last: int, fps: float) -> bool:
+def _creeps(track: Track, first: int, last: int, fps: float, stood: list[tuple[int, int]]) -> bool:
     """True for slow motion: after a second the picture has changed much more than after one frame.
 
     Grain makes any two frames of a still shot equally different, however far apart they are.
@@ -184,8 +272,12 @@ def _creeps(track: Track, first: int, last: int, fps: float) -> bool:
 
     def busy_tenth(gap: int) -> float:
         d = np.abs(level[gap:] - level[:-gap]).reshape(len(level) - gap, -1)
-        return float(np.median(np.percentile(d, 90, axis=1)))
+        moving = ~stops[:len(d)]
+        return float(np.median(np.percentile(d[moving] if moving.any() else d, 90, axis=1)))
 
+    stops = np.zeros(len(level), bool)  # a long stop says nothing about the motion around it
+    for a, b in stood:
+        stops[a:b] = True
     far = busy_tenth(min(last - first, max(2, round(fps))))
     return far > 0.6 and far > 2 * busy_tenth(1)
 

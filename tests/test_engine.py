@@ -66,6 +66,81 @@ def test_one_flash_is_only_a_review():
     assert r.findings[0].start_frame == 30
 
 
+def test_a_slow_pulse_counts_each_return_once():
+    beat = 5 * np.sin(2 * np.pi * np.arange(96) / 12)  # two a second for four seconds
+    r = run(lit(pan(96, speed=0), beat))
+    assert kinds(r) == [("review", "flicker")]
+    assert "comes back 8 times" in r.findings[0].message and r.findings[0].details["flashes"] == 8
+
+
+def odd(kind, frames=1, at=30):
+    """A pan in which something else shows for a moment."""
+    p = pan(N)
+    for i in range(at, at + frames):
+        if kind == "black lower half":
+            p[i, H // 2:] = 0
+        elif kind == "white left half":
+            p[i, :, :W // 2] = 235
+        elif kind == "green quarter":
+            p[i, H // 2:, W // 2:] = (0, 200, 0)
+        elif kind == "mirrored":
+            p[i] = p[i, :, ::-1]
+        else:  # from another time
+            p[i] = pan(200)[i + 130]
+    return p
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("kind, frames", [("black lower half", 1), ("black lower half", 3), ("white left half", 1),
+                                          ("green quarter", 1), ("green quarter", 3), ("mirrored", 1), ("other time", 1)])
+def test_a_frame_that_does_not_belong_is_a_review(tmp_path, kind, frames, compressed):
+    r = through_codec(tmp_path, odd(kind, frames), compressed)
+    assert kinds(r) == [("review", "flicker")] and len(r.shots) == 1
+    f = r.findings[0]
+    assert (f.start_frame, f.end_frame) == (30, 29 + frames)
+    assert "comes back" in f.message and "stays that way" not in f.message
+    if kind == "green quarter":
+        assert f.region == pytest.approx((0.5, 0.5, 0.5, 0.5), abs=0.06)
+
+
+def test_odd_frames_that_come_back_are_counted_and_not_listed_one_by_one():
+    p = pan(N)
+    for i in (20, 26, 33, 40):
+        p[i, H // 2:] = 0
+    r = run(p)
+    assert kinds(r) == [("review", "flicker")] and "comes back, 4 times" in r.findings[0].message
+    assert (r.findings[0].start_frame, r.findings[0].end_frame) == (20, 40)
+
+
+def test_a_small_odd_patch_does_not_become_a_step_of_the_whole_picture():
+    p = pan(N)
+    p[30, 100:150, 100:160] = (0, 200, 0)
+    assert not any("stays that way" in f.message for f in run(p).findings)
+
+
+def test_a_faint_flicker_on_a_smooth_background_is_found():
+    # When the patch goes dark it looks just like the picture beside it.
+    y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+    p = np.repeat((110 + x / 12 + y / 16)[None, :, :, None], N, 0).repeat(3, -1)
+    for beat in ([i % 2 for i in range(N)], [i // 3 % 2 for i in range(N)]):
+        r = run(lit(p, [6 * b for b in beat], (0.4, 0.4, 0.1, 0.2)))
+        assert kinds(r) == [("fail", "flicker")]
+        x0, y0, w, h = r.findings[0].region
+        assert abs(x0 - 0.4) < 0.05 and abs(y0 - 0.4) < 0.08 and w < 0.2 and h < 0.3
+
+
+@pytest.mark.parametrize("each", [1, 2])
+@pytest.mark.parametrize("size, reach, period", [(12, 6, 4), (20, 10, 8), (30, 4, 3), (16, 24, 10)])
+def test_a_small_thing_that_swings_on_a_smooth_background_does_not_fail(size, reach, period, each):
+    y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+    p = np.repeat((110 + x / 12 + y / 16)[None, :, :, None], N, 0).repeat(3, -1)
+    for i in range(N):
+        middle = W / 2 + reach * np.sin(2 * np.pi * (i // each * each) / period + 0.4)
+        inside = np.clip(size - np.hypot(x - middle, y - H / 2), 0, 1)[..., None]
+        p[i] = p[i] * (1 - inside) + np.float32([190, 150, 120]) * inside
+    assert run(p).verdict != "FAIL"
+
+
 def test_a_faint_flicker_below_the_limit_is_left_alone_until_the_limit_is_lowered():
     p = lit(pan(N, speed=0), flicker(N, 10, 50, 0.6))
     assert run(p).verdict == "PASS"
@@ -444,6 +519,58 @@ def test_a_freeze_after_an_eased_stop_is_a_review():
     middle = len(where) // 2
     where = np.concatenate([where[:middle], where[middle] + 2.5 * np.arange(1, 30)])
     assert not [h for h in holds_of(run(moved(where))) if h[0] == "fail"]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("seconds, fps", [(1.5, 24), (3, 24), (2, 50)])
+def test_a_long_stop_is_never_passed_over(tmp_path, seconds, fps, compressed):
+    # Without a jump behind it, the pause can be meant, so this is a review and not a fail.
+    k, step = round(seconds * fps), 72 / fps
+    r = through_codec(tmp_path, moved(frozen(np.arange(round(2.5 * fps)) * step, fps, k)), compressed, fps)
+    assert [h[0] for h in holds_of(r)] == ["review"]
+    f = next(f for f in r.findings if f.kind == "hold")
+    assert abs(f.start_frame - fps) <= 1 and abs(f.end_frame - fps - k) <= 1
+    assert "stops dead for" in f.message and "goes on from the same place" in f.message
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_a_long_freeze_with_a_jump_behind_it_fails(tmp_path, compressed):
+    move = np.arange(100) * 1.5
+    r = through_codec(tmp_path, moved(np.concatenate([move[:24], np.full(41, move[24]), move[25:60] + 14])), compressed)
+    assert one_failed_hold(r, 24, 64)
+
+
+def test_one_thing_that_rests_for_long_in_a_still_picture_does_not_fail():
+    # As in titles and screen recordings, with and without a jump after the rest.
+    for go_on in (20, 25):
+        r = run(ball(80, lambda i: i if i <= 20 else 20 if i <= 60 else i - 60 + go_on))
+        assert [h[0] for h in holds_of(r)] == ["review"]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_a_long_rest_that_the_move_eases_into_and_out_of_passes(tmp_path, compressed):
+    r = through_codec(tmp_path, moved(eased(4.6, 2.0)), compressed)
+    assert not [h for h in holds_of(r) if h[0] == "fail"]
+    if not compressed:
+        assert r.verdict == "PASS"
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("at_start", [False, True])
+def test_a_smooth_picture_that_stands_still_beside_a_cut(tmp_path, at_start, compressed):
+    # More than half of such a picture hardly changes while it moves.
+    y = np.linspace(0, 1, H)[None, :, None, None]
+    p = pan(72, speed=3, picture_of=lambda i: max(0, i - 24) if at_start else min(i, 47))
+    p = 115 + (p - 115) * np.where(y > 0.6, 1, 0.06)
+    r = through_codec(tmp_path, p, compressed)
+    assert [h[0] for h in holds_of(r)] == ["review"]
+    assert ("at the start" if at_start else "at the end") in r.findings[0].message
+
+
+@pytest.mark.parametrize("ends", ["in", "out"])
+def test_a_move_that_eases_out_of_or_into_a_rest_beside_a_cut_passes(ends):
+    where = eased(4.8, 2.4)[:len(eased(4.8, 2.4)) // 2] if ends == "in" else eased(4.8, 2.4)[len(eased(4.8, 2.4)) // 2:]
+    assert not holds_of(run(moved(where - where.min())))
 
 
 def test_all_frames_of_a_freeze_in_a_soft_slow_pan_are_counted():

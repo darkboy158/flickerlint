@@ -2,13 +2,13 @@
 
 flickerlint checks AI-generated video for faults you only see in motion: flicker, stuck frames, slow brightness or colour drift, and bad joins between clips. It shows you the exact frames, so you can judge for yourself.
 
-![Report for the demo clip: a flickering window and eight held frames, with the frames that show each fault](docs/report.png)
+![Report for the demo clip: a flickering window, eight held frames and a slow colour drift on a timeline, with the frames that show the flicker](docs/report.png)
 
-It runs on your computer, needs no graphics card and no AI model, and sends nothing anywhere. Use it from the command line, from Python, in ComfyUI, or from an AI agent through MCP.
+It runs on your computer and needs no graphics card, no AI model and no internet connection. Use it from the command line, from Python, in ComfyUI, or from an AI agent through MCP.
 
 ## Why
 
-An AI agent, or a person in a hurry, often checks a video by looking at a few still frames. Flicker does not show in a still. Simple difference checks have the opposite problem: they raise an alarm at every cut, camera move and flash.
+An AI agent, or a person in a hurry, often checks a video by looking at a few still frames. Flicker does not show in a still. Simple difference checks have the opposite problem: they often raise an alarm at cuts, fades, flashes and animation on twos.
 
 flickerlint first follows the motion and finds the cuts, dissolves and fades. Then it measures what is left. When something looks like a fault but is probably meant, it says so. When it could not measure a stretch of the video, it says that too.
 
@@ -39,14 +39,16 @@ flickerlint join part1.mp4 part2.mp4        # does the second clip continue the 
 flickerlint loop loop.mp4                   # does the end meet the start?
 ```
 
+You can give `check` several files at once. `--json shot.json` writes the result for other programs, `--quiet` prints only the verdict, and `--fps 24` sets the frame rate of an image folder.
+
 | Verdict | Exit code | Meaning |
 |---|---|---|
-| PASS | 0 | No limit was crossed in the parts that were measured. It does not mean the video is good. |
+| PASS | 0 | No limit was crossed in the parts that were measured. It does not mean the video is good. The report lists what was not measured. |
 | FAIL | 1 | A limit was crossed. The report shows where. |
-| REVIEW | 2 | This may be a fault or intended, such as a flash or a slow light change. A person should look. |
+| REVIEW | 2 | This may be a fault or intended, such as a flash or a slow light change. You also get it when the file is cut off, or when too little of it could be measured. A person should look. |
 | none | 3 | The file could not be read, or the command was wrong. |
 
-If a strobe or a freeze is meant to be there, leave it out with `--ignore 2.0-2.5` (seconds). Use `--max-drift 3` to turn slow drift into a FAIL.
+If a strobe or a freeze is meant to be there, leave it out with `--ignore 2.0-2.5` (seconds). Use `--max-drift 3` to turn slow drift of more than 3 percent into a FAIL. Smaller drift stays a REVIEW.
 
 ### From an AI agent (MCP)
 
@@ -56,6 +58,8 @@ This part needs Python 3.11 or later.
 pip install "flickerlint[mcp] @ git+https://github.com/darkboy158/flickerlint"
 claude mcp add flickerlint -- flickerlint mcp
 ```
+
+If you installed it in a virtual environment, use the full path to `flickerlint` in the second command. The server opens local files only, and clips of up to 5 minutes.
 
 For other apps, copy [`examples/mcp_config.json`](examples/mcp_config.json). The agent gets three tools: `check_clip`, `show_finding` (returns the frames as pictures) and `compare_join`.
 
@@ -81,41 +85,55 @@ for finding in report.findings:
 | Check | A fault | Not a fault |
 |---|---|---|
 | Flicker | the whole picture, or one area, gets brighter and darker again and again | cuts, fades, light that changes smoothly. One single flash is a REVIEW |
-| Held frames | the picture stops and jumps on while the shot is moving | animation on twos or threes, 24 fps inside a 30 or 60 fps file, still shots |
+| Held frames | the picture stops and jumps on while the shot is moving | animation on twos or threes, 24 fps inside a 30 or 60 fps file, still shots, a camera that slows to a rest |
 | Drift | brightness, colour or contrast slides away over a shot | reported as REVIEW, because a slow light change may be meant |
-| Joins and loops | a step in brightness, colour or motion, or repeated frames | a clean continuation |
+| Joins and loops | with `join` and `loop`: a step in brightness, colour or motion, or repeated frames | a clean continuation |
 
 It does **not** check hands, faces, identity, text, sound, jerky camera moves, or whether the video matches its prompt.
 
 ## How well it works
 
-The benchmark in [`bench/`](bench) draws short clips with known faults, next to harmless clips that look similar. The limits were tuned on a separate set. This is the result on 125 clips the tool had not seen, run once on the finished version:
+### On clips drawn by code
+
+The benchmark in [`bench/`](bench) draws 125 short clips: 65 with a total of 67 known faults, and 60 harmless ones that look similar. The limits were tuned on a separate set.
 
 | | flickerlint | Simple difference check |
 |---|---|---|
 | Planted faults found | 65 of 67 | 23 of 67 |
-| Harmless clips marked FAIL | 2 of 60 | 32 of 60 |
-| Harmless clips marked REVIEW | 4 of 60 | not used |
+| Harmless clips marked FAIL | 1 of 60 | 32 of 60 |
+| Harmless clips marked REVIEW | 7 of 60 | not used |
 
-Of the 65 faults found, 40 were a FAIL and 25 a REVIEW. The two missed faults were both texture flicker ("boiling"), of medium strength. The two false alarms were a lightning clip and a moving light. The simple check is a short script of our own ([`baseline.py`](bench/baseline.py)), not another tool.
+Of the 65 faults found, 40 were a FAIL and 25 a REVIEW. Counted the same way, 8 of the 60 harmless clips were flagged. The false FAIL was a lightning clip. The two missed faults were both texture flicker ("boiling"), of medium strength. The simple check is a short script of our own ([`baseline.py`](bench/baseline.py)), not another tool.
 
-**Read these numbers with care.** Every clip is a drawing made by code, not real AI video, so they show that the tool can handle these patterns. They do not show how often it is right on real clips. Both sets also come from the same drawing code. In a separate batch of 44 drawn faults with random settings (not in this repository), it found 36, and only 5 of the 10 stuck-frame faults among them.
+**These clips are no longer unseen.** The first run, on December 25, 2026, gave the same 65 of 67, with 2 false FAILs and 4 false REVIEWs. After that run the engine was changed, because a review with other clips showed that smooth camera moves were wrongly marked as frozen. The table shows the run after that change.
+
+Smooth moves are still a weak spot. On 27 harmless camera moves that slow down and speed up, 5 were still marked FAIL and 11 REVIEW. Before the change it was 15 FAILs.
+
+### On real AI video
+
+We ran it on 33 of the author's own AI renders, mostly made with Wan. It passed 28 and marked 5 for review: two sudden drops in brightness, two slow shifts toward blue, and one flickering area. We confirmed the drops and the shifts by measuring the pixels separately. One of these clips had been wrongly marked FAIL before the engine change, so they are not a clean test either.
+
+For 17 of the clips, we wrote down the faults we could see before running the tool. Five had a visible jump. flickerlint marked two of those five, and **it missed the other three**. In those, people are replaced or two takes blend into each other over a few frames. Several clips it passed also had melting limbs or people who vanish, which it does not check. We cannot publish these clips.
+
+So use it to find problems faster, not to approve a shot.
 
 Run it yourself with `python -m bench.run --set holdout`.
 
 ### What it can miss
 
 - Faint, irregular flicker of about 1 to 1.5 percent, one slow dip in brightness, and flicker during very fast camera moves
+- Joins inside one file that are spread over several frames, for example by frame interpolation
 - Wobbling outlines, objects that change shape, and a camera that jerks
 - Faults in very small areas, under about 0.3 percent of the picture
-- Stuck frames in slow zooms, under heavy grain or with strong compression
-- Drift in very short or very fast shots
-
-We also tried it on two real AI clips, and it passed both. It should not have been so kind. The first has one slow dip in brightness, and in the second the camera lurches and a wall smears. flickerlint has no check for these yet.
+- Many stuck frames in slow, shaky or grainy shots, or with strong compression. In our hardest tests it missed about half
+- Frames that play twice inside one file: it found 20 of 50 in our own test, and those get a REVIEW
+- A cut-off `.ts` or raw stream, because these files do not store their length. Damage in the middle of a file is only listed under "Not measured"
 
 ### Speed
 
-About three times faster than real time for a 1080p, 24 fps file on a 12-core desktop processor (Ryzen 9 5900X). With one core it can be slower than real time. 4K was not tested.
+On a 12-core desktop processor (Ryzen 9 5900X), 30 seconds of 1080p, 24 fps film took between 14 and 44 seconds, depending on what else the computer was doing. A 10-minute file needed about 1 GB of memory. 4K was not tested.
+
+It was built and tested on Windows with Python 3.13. Linux and macOS should work, but nobody has tried them yet.
 
 ## How it works
 

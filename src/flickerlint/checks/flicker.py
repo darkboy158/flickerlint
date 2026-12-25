@@ -167,7 +167,7 @@ def _describe(v: ShotView, steps, group, longest, s: Settings) -> Shake | None:
     even = float(np.abs(x.mean(1)).sum() / max(1e-6, np.abs(x).mean(1).sum()))
     # Judged on the strong steps. In 50 or 60 fps files one swing is spread over several of them.
     big = np.abs(x) > max(0.3, 0.5 * float(np.percentile(np.abs(x).mean(1), 90)))
-    detail = float(np.median(v.uneven[a:b][:, group][big] / np.abs(x[big]))) if big.any() else 9.0
+    detail = float(np.median(v.uneven[a:b][:, group][big].astype(np.float32) / np.abs(x[big]))) if big.any() else 9.0
     tiles = np.stack(np.divmod(group, v.w), axis=1)
     return Shake("area", v.first + a, v.first + b, len(q) - 1, size, [v.first + k for k in q], tiles, even, detail,
                  _fixed(v, a, b, tiles))
@@ -215,7 +215,7 @@ def _redrawn(v: ShotView, fps: float, s: Settings) -> list[Shake]:
         power = (y * y).sum(0)
         size = np.sqrt(power / len(y))
         # Coarse film grain also starts anew each frame, but most of it is finer than a tile.
-        grain = np.median(v.rough[a:a + span][active], axis=0)
+        grain = np.median(v.rough[a:a + span][active].astype(np.float32), axis=0)
         strong = (size > max(0.5 * s.flicker_area, 0.8)) & (size > 0.8 * grain) & (np.abs(y).max(0) < 3 * size)
         # Judged over 5 x 5 tiles, because one tile alone has too few steps to be sure.
         back = _box_mean((-(y[1:] * y[:-1]).sum(0)).reshape(v.h, v.w), 2) / (_box_mean(power.reshape(v.h, v.w), 2) + 1e-6)

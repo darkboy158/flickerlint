@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..cuts import Edits
-from ..measure import Track
+from ..measure import Track, in_parts
 
 
 def fit_exposure(change: np.ndarray, level: np.ndarray, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -13,6 +13,9 @@ def fit_exposure(change: np.ndarray, level: np.ndarray, weight: np.ndarray) -> t
 
     Tiles that do something else (a passing object, local flicker) lose their weight.
     """
+    if len(change) > 1000:  # each step stands alone, so long shots go through in parts
+        both = in_parts(len(change), lambda r: np.stack(fit_exposure(change[r], level[r], weight[r]), axis=1))
+        return both[:, 0], both[:, 1]
     base = weight.astype(np.float32) + 1e-4
     w = base
     offset = gain = np.zeros(len(change), np.float32)
@@ -29,6 +32,12 @@ def fit_exposure(change: np.ndarray, level: np.ndarray, weight: np.ndarray) -> t
     return offset, gain
 
 
+def _low(values: np.ndarray) -> np.ndarray:
+    """The 30th percentile of each tile."""
+    tiles = values.shape[1]
+    return in_parts(tiles, lambda part: np.percentile(values[:, part].astype(np.float32), 30, axis=0), 100)
+
+
 def curve_of(steps: np.ndarray) -> np.ndarray:
     """Adds up steps to a brightness curve that starts at zero."""
     return np.concatenate([np.zeros((1, steps.shape[1]), np.float32), np.cumsum(steps, axis=0)]).astype(np.float32)
@@ -43,9 +52,9 @@ class ShotView:
         n = b - a
         self.h, self.w = track.change.shape[1:]
         self.change = track.change[a:b].astype(np.float32).reshape(n, -1)
-        self.level = track.level(a, b)[..., 0].reshape(n, -1)
-        self.uneven = track.uneven[a:b].astype(np.float32).reshape(n, -1)
-        self.rough = rough = track.rough[a:b].astype(np.float32).reshape(n, -1)
+        self.level = track.light(a, b).reshape(n, -1)
+        # These two stay in their small number type. Whoever needs a part of them widens it.
+        self.uneven, self.rough = track.uneven[a:b].reshape(n, -1), track.rough[a:b].reshape(n, -1)
         self.skip = (track.elsewhere[a:b] | track.entered[a:b]).reshape(n, -1)
         # Where most of the detail found no match, the picture moved too fast or changed too much.
         self.blocked = edits.blocked[a:b]
@@ -71,4 +80,4 @@ class ShotView:
             self.colour[:, c] = (offset + gain * tone) * good
         # Expected jitter of a tile's average from grain. Fine grain averages out over 64 pixels,
         # coarse grain shows as cells that differ. A low percentile keeps flicker out of it.
-        self.noise = np.maximum(np.percentile(rough, 30, axis=0) / 8, 0.6 * np.percentile(self.uneven, 30, axis=0))
+        self.noise = np.maximum(_low(self.rough) / 8, 0.6 * _low(self.uneven))

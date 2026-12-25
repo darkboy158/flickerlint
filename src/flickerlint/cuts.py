@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .measure import Track
+from .measure import Track, in_parts
 
 
 @dataclass
@@ -37,10 +37,13 @@ def _gap(a: np.ndarray, b: np.ndarray) -> float:
 
 def _explained(track: Track) -> np.ndarray:
     """Share of the change in each step that following the motion takes away."""
-    plain = track.plain.astype(np.float32)
-    change, uneven = track.change.astype(np.float32), track.uneven.astype(np.float32)
-    left = np.sqrt(change * change + uneven * uneven).sum((1, 2))
-    return 1 - left / (plain.sum((1, 2)) + 0.05 * plain[0].size)
+    def part(rows: slice) -> np.ndarray:
+        plain = track.plain[rows].astype(np.float32)
+        change, uneven = track.change[rows].astype(np.float32), track.uneven[rows].astype(np.float32)
+        left = np.sqrt(change * change + uneven * uneven).sum((1, 2))
+        return 1 - left / (plain.sum((1, 2)) + 0.05 * plain[0].size)
+
+    return in_parts(len(track), part)
 
 
 def _likeness(a: np.ndarray, b: np.ndarray) -> float:
@@ -51,10 +54,12 @@ def _likeness(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def lost_detail(track: Track) -> np.ndarray:
-    n = len(track)
-    t = track.texture.astype(np.float32)
-    t = t.reshape(n, t.shape[1] // 2, 2, t.shape[2] // 2, 2).mean((2, 4)).clip(0, 6)
-    return (track.miss.astype(np.float32) * t).sum((1, 2)) / (t.sum((1, 2)) + 1)
+    def part(rows: slice) -> np.ndarray:
+        t = track.texture[rows].astype(np.float32)
+        t = t.reshape(len(t), t.shape[1] // 2, 2, t.shape[2] // 2, 2).mean((2, 4)).clip(0, 6)
+        return (track.miss[rows].astype(np.float32) * t).sum((1, 2)) / (t.sum((1, 2)) + 1)
+
+    return in_parts(len(track), part)
 
 
 def find_edits(track: Track, fps: float) -> Edits:

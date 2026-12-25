@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..measure import Track
+from ..measure import Track, in_parts
 from ..settings import Settings
 from .shot import ShotView
 
@@ -17,6 +17,7 @@ class Drift:
     amount: float  # signed for brightness and contrast
     toward: str  # plain word for the direction
     limit: float
+    fail: bool = False  # past the limit that the user set
 
 
 def _smooth(x: np.ndarray, k: int) -> np.ndarray:
@@ -48,41 +49,44 @@ def find_drift(track: Track, v: ShotView, fps: float, s: Settings, steps: list[i
     out here, or one jump would count as a slow change too.
     """
     n = v.last - v.first
-    if n < max(8, fps):  # change within one second is not slow
-        return [], True
     if v.lost.mean() > 0.1:
         return [], False
-    level = track.level(v.first, v.last + 1)
+    first = v.first
+    # Average brightness and colour of each frame, and how far its tones spread.
+    plain = in_parts(n + 1, lambda r: track.level(first + r.start, first + r.stop).mean((1, 2)))
+    spread = in_parts(n + 1, lambda r: track.light(first + r.start, first + r.stop).std((1, 2))) + 0.5
     slow = np.ones(n, np.float32)
     for at in steps:
-        t = at - v.first
-        slow[t - 1] = 0
-        level[t:] -= np.median(level[t] - level[t - 1], axis=(0, 1))
-    luma = level[..., 0]
+        slow[at - first - 1] = 0
+        before, after = track.level(at - 1, at + 1)
+        plain[at - first:] -= np.median(after - before, axis=(0, 1))
     # Two independent readings have to agree. The plain average moves when the camera shows
     # something else. The sum of matched steps ignores that, but adds up tiny errors.
-    plain = luma.mean((1, 2))
-    amount = _agree(_trend(plain, fps), _trend(np.concatenate([[0], np.cumsum(v.middle * slow)]), fps))
+    amount = _agree(_trend(plain[:, 0], fps), _trend(np.concatenate([[0], np.cumsum(v.middle * slow)]), fps))
     out = []
-    top = s.max_drift
-    limit = top if top is not None else s.drift_brightness
-    if abs(amount) > limit:
-        out.append(Drift("brightness", amount, "brighter" if amount > 0 else "darker", limit))
 
-    pair = [_agree(_trend(level[..., c + 1].mean((1, 2)), fps),
+    def note(what: str, size: float, usual: float, toward: str) -> None:
+        # A limit set by the user decides what fails. What is worth a look stays the same.
+        top = s.max_drift
+        if top is not None and abs(size) > top:
+            out.append(Drift(what, size, toward, top, fail=True))
+        elif abs(size) > usual:
+            out.append(Drift(what, size, toward, usual))
+
+    note("brightness", amount, s.drift_brightness, "brighter" if amount > 0 else "darker")
+
+    pair = [_agree(_trend(plain[:, c + 1], fps),
                    _trend(np.concatenate([[0], np.cumsum(v.colour[:, c] * slow)]), fps)) for c in range(2)]
     amount = float(np.hypot(*pair))
-    limit = top if top is not None else s.drift_colour
-    if amount > limit:
-        out.append(Drift("colour", amount, _colour_name(*pair), limit))
+    note("colour", amount, s.drift_colour, _colour_name(*pair))
 
-    spread = luma.std((1, 2)) + 0.5
     grown = 100 * (np.exp(_agree(_trend(np.log(spread), fps),
                                  _trend(np.concatenate([[0], np.cumsum(v.contrast * slow)]), fps))) - 1)
     if abs(grown) > s.drift_contrast:
         # Brighter footage has more contrast by itself. Report contrast only when it stands alone.
         if not any(d.what == "brightness" for d in out):
-            out.append(Drift("contrast", float(grown), "stronger" if grown > 0 else "weaker", s.drift_contrast))
+            # Below its own limit, contrast changes with what is in the picture, so that one always holds.
+            note("contrast", float(grown), s.drift_contrast, "stronger" if grown > 0 else "weaker")
     return out, True
 
 

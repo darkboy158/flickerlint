@@ -19,8 +19,7 @@ class Flash:
 
 
 def find_flashes(track: Track, first: int, last: int, blocked: np.ndarray, fps: float, s: Settings) -> list[Flash]:
-    level = track.level(first, last + 1)
-    luma = level[..., 0]
+    luma = track.light(first, last + 1)
     n = len(luma)
     longest = max(2, round(0.5 * fps))  # what stays longer is a step or moving light
     out: list[Flash] = []

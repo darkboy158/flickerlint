@@ -344,10 +344,9 @@ class Track:
         self._last = now
 
     def finish(self) -> "Track":
-        for k, v in self._rows.items():
-            setattr(self, k, np.stack(v))
-        self._rows = {}
-        self._last = None
+        for k in list(self._rows):
+            setattr(self, k, np.stack(self._rows.pop(k)))  # frees each list before the next is stacked
+        self._last = self._comparer = None
         self.times = np.asarray(self.times)
         self.keys = np.asarray(self.keys)
         return self
@@ -358,3 +357,13 @@ class Track:
     def level(self, a: int, b: int) -> np.ndarray:
         """Brightness and two colour differences per tile for frames a to b - 1, in percent."""
         return self._level[a:b].astype(np.float32) / 256
+
+    def light(self, a: int, b: int) -> np.ndarray:
+        """Only the brightness of ``level``, at a third of the memory."""
+        return self._level[a:b, ..., 0].astype(np.float32) / 256
+
+
+def in_parts(n: int, work, size: int = 1000) -> np.ndarray:
+    """Joins ``work(slice)`` for all parts of ``n`` steps, so that long shots need no huge copies."""
+    parts = [work(slice(a, min(n, a + size))) for a in range(0, n, size)]
+    return np.concatenate(parts)

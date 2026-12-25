@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..measure import Track
+from ..measure import Track, in_parts
 
 #: How long a drawing stays on screen, on average, in known rhythms.
 _RHYTHMS = (1.0, 2.0, 3.0, 4.0, 5 / 4, 5 / 2, 3 / 2, 6 / 5, 12 / 5, 15 / 8, 15 / 4, 25 / 16, 25 / 24)
@@ -24,9 +24,11 @@ class Hold:
     extra: int  # repeats beyond what the rhythm calls for
     #: stop: motion stops and goes on. rhythm: a break in twos or threes. edge: at a cut.
     #: sweep: only a line or a small object was crossing the picture before and after.
+    #: ease: motion slows to a rest and speeds up again. half: it slows down before, or not quite clearly.
     reason: str
     before: float = 0.0
     after: float = 0.0
+    catch_up: float = 0.0  # the first step after it, compared with the usual one
 
 
 @dataclass
@@ -46,10 +48,13 @@ def frame_change(track: Track, first: int, last: int) -> np.ndarray:
     A small moving part in a still picture keeps the last one high, so it is not taken for a freeze.
     A line that wipes across a moving picture lifts only the last one, so it does not hide motion.
     """
-    p = track.plain[first + 1:last + 1].astype(np.float32).reshape(last - first, -1)
-    n = p.shape[1]
-    p = np.sort(p, axis=1)
-    return np.stack([p[:, n // 2], p[:, n - n // 10], p[:, -max(4, n // 100):].mean(1)], axis=1)
+    def part(rows: slice) -> np.ndarray:
+        p = track.plain[first + 1:last + 1][rows].astype(np.float32)
+        p = np.sort(p.reshape(len(p), -1), axis=1)
+        n = p.shape[1]
+        return np.stack([p[:, n // 2], p[:, n - n // 10], p[:, -max(4, n // 100):].mean(1)], axis=1)
+
+    return in_parts(last - first, part)
 
 
 def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
@@ -85,6 +90,7 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
     out.steady = float(fits.mean()) if len(fits) else 1.0
     most = math.ceil(out.rhythm - 1e-6)
     least = 0.5 * float(np.median(size[~out.repeated])) if out.slow else 1.0
+    pace, light = _pace(track, first, last)
     inner = stay[1:-1]
     # Pictures that keep changing speed (graphics that pop up and rest) have no rhythm to break.
     lively = float((inner <= most).mean()) if len(inner) else 0.0
@@ -117,8 +123,16 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
         hold.before, hold.after = float(np.median(moves_a)), float(np.median(moves_b))
         if inside > 0.35 * min(hold.before, hold.after):
             continue
-        # A move that slows down, rests and starts again is natural. A freeze cuts off full motion.
-        if _dies_down(moves_a) or _dies_down(moves_b[::-1]):
+        # Where the light changes more than the picture moves, a pulse that turns round looks like a stop.
+        # Then the motion alone has to stand still.
+        rows = np.r_[rows_a, rows_b][~out.repeated[np.r_[rows_a, rows_b]]]
+        if np.median(light[rows]) > np.median(pace[rows]) and pace[a:b].max() > 0.35 * np.median(pace[rows]):
+            continue
+        # A camera that slows down, rests or turns round, and speeds up again also stands still for a
+        # moment. A freeze cuts off motion that was not about to stop.
+        into = _eases(pace[rows_a][~out.repeated[rows_a]], pace[a:b], fps)
+        away = _eases(pace[rows_b][~out.repeated[rows_b]][::-1], pace[a:b][::-1], fps)
+        if into + away < 4 and (_dies_down(moves_a) or _dies_down(moves_b[::-1])):
             continue
         # Graphics often animate one part, rest, then animate another. A frozen shot goes on where
         # it stopped, with the same parts moving.
@@ -130,6 +144,20 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
         # changing, in a third of the frames or more. In wipes it is about a tenth.
         elif max(_lasting(track, first, rows_a), _lasting(track, first, rows_b)) < 0.2:
             hold.reason = "sweep"
+        if into + away == 4:
+            hold.reason = "ease"
+        # Compression needs a few frames to catch up after a freeze, which looks like easing away. So
+        # only motion that also slows down before the pause counts in its favour.
+        elif into and into + away >= 2 and hold.reason == "stop":
+            hold.reason = "half"
+        elif hold.reason == "stop" and extra >= 3 and not away:
+            # Compression repairs a frozen picture bit by bit, which moves far less than the shot does.
+            # Such steps still belong to the freeze.
+            move = np.median(change[rows_b][~out.repeated[rows_b]], axis=0)
+            while hold.end < last - 1 and (change[hold.end - first] < 0.35 * move).all():
+                hold.end += 1
+                hold.extra += 1
+        hold.catch_up = float(size[min(hold.end - first, n - 1)] / max(hold.after, 1e-6))
         out.holds.append(hold)
     return out
 
@@ -151,7 +179,7 @@ def _creeps(track: Track, first: int, last: int, fps: float) -> bool:
 
     Grain makes any two frames of a still shot equally different, however far apart they are.
     """
-    level = track.level(first, last + 1)[..., 0]
+    level = track.light(first, last + 1)
     level = level - np.median(level, axis=(1, 2), keepdims=True)  # a change of exposure is not motion
 
     def busy_tenth(gap: int) -> float:
@@ -168,6 +196,56 @@ def _dies_down(moves: np.ndarray) -> bool:
         return False
     usual = float(np.median(moves))
     return moves[-1] < 0.6 * usual and 2 * moves[-1] - moves[-2] < 0.2 * usual
+
+
+def _pace(track: Track, first: int, last: int) -> tuple[np.ndarray, np.ndarray]:
+    """How fast the picture moves in each step, on a scale that grows evenly with the speed, and how
+    much the light of the whole picture changes.
+
+    The change of fine detail is not such a scale: it is already full after a pixel or two. The mean
+    of a whole tile keeps growing, so it shows how a move slows down.
+    """
+    step = np.diff(track.light(first, last + 1), axis=0)
+    light = np.median(step, axis=(1, 2))
+    step = step - light[:, None, None]
+    return np.sqrt((step * step).mean((1, 2))), np.abs(light)
+
+
+def _eases(outside: np.ndarray, inside: np.ndarray, fps: float) -> int:
+    """2 if the motion runs out by itself toward a pause, 0 if the pause cuts it off, 1 in between.
+
+    ``outside`` are the moving steps in order toward the pause, ``inside`` the steps of the pause from
+    this side on. The speed itself does not matter, only its shape: a move that eases out would be
+    near zero where the pause starts, if it went on slowing down the same way. A frozen one would not.
+    """
+    # Grain and compression move a little even while the picture stands still. That part is taken off.
+    rest = float(inside.min())
+    outside, inside = (np.sqrt(np.maximum(x * x - rest * rest, 0)) for x in (outside, inside))
+    row = list(outside)
+    if len(row) < 3:
+        return 0
+    # The last slow steps of an easing move count as repeated, so they are put back into the move. After
+    # a freeze, the first repeat may hold a trace of compression, far smaller than the step before it.
+    middle = inside[len(inside) // 4:len(inside) - len(inside) // 4]
+    k = 0
+    while k < len(inside) and inside[k] > max(0.25 * row[-1], 1.5 * float(np.median(middle))):
+        row.append(inside[k])
+        k += 1
+    then = float(inside[k]) if k < len(inside) else 0.0
+    # Compressed video often moves in pairs of steps, so single steps say little. The shape is read from
+    # the last three tenths of a second, a tenth at a time.
+    row = row[::-1]
+    g = max(2, round(0.1 * fps))
+    near, far, farther = (row[i * g:(i + 1) * g] for i in range(3))
+    if len(far) < 1 or np.mean(near) <= 0 or np.mean(far) < 1.15 * np.mean(near):
+        return 0  # not slowing down
+    if len(farther) and np.mean(farther) < 0.9 * np.mean(far):
+        return 0  # up and down, as with a hand-held camera
+    # A straight line through the last two tenths, carried on to the first step of the pause.
+    slope = (np.mean(far) - np.mean(near)) / ((len(near) + len(far)) / 2)
+    ahead = np.mean(near) - slope * (len(near) + 1) / 2
+    missing = (ahead - then) / np.mean(near)
+    return 2 if missing <= 0.35 else 1 if missing <= 0.65 else 0
 
 
 def _same_place(track: Track, first: int, before: slice, after: slice, repeated: np.ndarray) -> float:

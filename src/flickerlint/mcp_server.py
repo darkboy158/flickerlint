@@ -7,12 +7,15 @@ The three tools only read. They open the paths they are given and write nothing.
 from __future__ import annotations
 
 import base64
+import re
 import sys
 import threading
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated
+
+import av
 
 from . import engine, report as out
 from .model import Finding, Report
@@ -39,6 +42,8 @@ INSTRUCTIONS = (
 )
 MAX_LISTED = 20
 IMAGE_WIDTH = 512
+#: A check cannot be stopped half way, so a long video would block the next request.
+MAX_MINUTES = 5
 
 
 @dataclass
@@ -85,7 +90,19 @@ def _state(path: Path) -> tuple:
     return tuple((f.name, s.st_size, s.st_mtime_ns) for f in files for s in [f.stat()])
 
 
+def _minutes(path: Path) -> float:
+    """Length that the file states, or 0 if it states none or cannot be opened (the check explains that)."""
+    try:
+        with av.open(str(path)) as box:
+            return (box.duration or 0) / av.time_base / 60
+    except (av.FFmpegError, OSError, ValueError):
+        return 0.0
+
+
 def _local(path: str) -> Path:
+    # Opening \\server\share can make Windows send login data to that server, so not even exists() may run.
+    if re.match(r"\s*[\\/]{2}", path):
+        raise ToolError("Network paths are not opened. Copy the file to this computer and give its local path.")
     p = Path(path).expanduser()
     if not p.exists():
         raise ToolError(f"There is no file or folder at {path}. Give the full path of a local file.")
@@ -95,6 +112,9 @@ def _local(path: str) -> Path:
         # A playlist would make FFmpeg open other files or addresses that nobody gave us.
         if head.startswith((b"#extm3u", b"ffconcat", b"[playlist]", b"<mpd", b"<?xml", b"v=0")):
             raise ToolError(f"{p.name} is a playlist or text file, not a video. Give the video file itself.")
+        if (length := _minutes(p)) > MAX_MINUTES:
+            raise ToolError(f"{p.name} is {length:.0f} minutes long. This server checks clips up to {MAX_MINUTES} minutes. "
+                            "Cut it into shots, or use the command line: flickerlint check.")
     return p
 
 
@@ -167,8 +187,8 @@ def check_clip(
     ignore: Annotated[list[list[float]] | None, Field(
         description="Time ranges in seconds that are meant to flash or stop, for example [[2.0, 2.5]].")] = None,
     max_drift: Annotated[float | None, Field(
-        gt=0, description="Fail if brightness or colour drifts by more than this percent of full brightness within "
-                          "a shot. Without it, drift is only marked for review.")] = None,
+        gt=0, description="Fail if brightness, contrast or colour drifts by more than this percent of full brightness "
+                          "within a shot. Without it, drift is only marked for review.")] = None,
 ) -> Annotated[CallToolResult, Result]:
     """Measure a video for faults over time: flicker, held or repeated frames, brightness and colour drift.
 
@@ -217,7 +237,7 @@ def show_finding(
         f = report.findings[number - 1]
         frames = _run(read_frames, str(p), out.evidence(report, f))
     text = (f"Finding {number}: {f.kind}, {f.level}, {out.span(f.start_time, f.end_time)}, "
-            f"{out.frame_span(f.start_frame, f.end_frame)}.\n{f.message} {out.measured_words(f)}")
+            f"{out.frame_span(f.start_frame, f.end_frame)}.\n{f.message} {out.measured_words(f)}".rstrip())
     return CallToolResult(content=[TextContent(type="text", text=text), *_pictures(report, f, frames)])
 
 

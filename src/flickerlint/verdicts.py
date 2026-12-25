@@ -8,7 +8,7 @@ from .checks.drift import find_drift
 from .checks.flash import find_flashes
 from .checks.flicker import Shake, find_shakes
 from .checks.holds import Holds, find_holds
-from .checks.joins import Step, find_steps_inside
+from .checks.joins import Step, find_replays, find_steps_inside
 from .checks.shot import ShotView
 from .cuts import find_edits
 from .measure import Track
@@ -18,6 +18,10 @@ from .settings import Settings
 BRIGHT = "% of full brightness"
 #: Areas and repeated frames listed one by one in a shot. The rest is counted in the last one.
 MOST = 6
+
+
+def _some(places: list[str], most: int = 8) -> str:
+    return ", ".join(places[:most]) + (f" and {len(places) - most} more" if len(places) > most else "")
 
 
 class Judge:
@@ -62,40 +66,53 @@ class Judge:
         track, fps, s = self.track, self.fps, self.s
         n = len(track)
         edits = find_edits(track, fps)
+        # Which steps each check could look at. Marked parts do not count for or against it.
+        self.saw_flicker, self.saw_holds, self.marked = (np.zeros(n, bool) for _ in range(3))
+        self.faint: list[tuple[int, int]] = []  # slow motion, where a held frame can hide
+        self.restless: list[tuple[int, int]] = []  # flicker in one area
+        self.unsteady: list[tuple[int, int]] = []  # flicker or a flash of the whole picture
         for a, b in s.ignore:
             hit = np.nonzero((self.times >= a - 1e-6) & (self.times <= b + 1e-6))[0]
             if len(hit):
                 # The step out of the marked part belongs to it as well.
                 edits.blocked[hit[0]:min(n, hit[-1] + 2)] = True
+                self.marked[hit[0]:min(n, hit[-1] + 2)] = True
                 self._seen("marked", hit[0], hit[-1], "You marked this part as intended, so it was not measured.")
         for e in edits.edits:
             self._seen("cut" if e.kind == "cut" else "fade", e.start, e.end, e.message)
         mixed = [f"{self.times[e.start]:.1f} to {self.times[e.end]:.1f} s" for e in edits.edits if e.kind != "cut"]
         if mixed:
-            more = f" and {len(mixed) - 8} more" if len(mixed) > 8 else ""
-            self.report.not_measured.append(f"Anything during a dissolve or fade: {', '.join(mixed[:8])}{more}.")
+            self.report.not_measured.append(f"Anything during a dissolve or fade: {_some(mixed)}.")
         for i, (a, b) in enumerate(edits.shots):
             end = float(self.times[b + 1]) if b + 1 < n else self.report.duration
             self.report.shots.append(Shot(i, a, b, float(self.times[a]), end))
             self._shot(i, a, b, edits)
+        self._replays(edits)
         self._clipping(edits)
+        if self.faint:
+            places = _some([f"{self.times[a]:.1f} to {self.times[b]:.1f} s" for a, b in self.faint])
+            self.report.not_measured.append("Some held frames in slow motion, where grain or compression can hide them: "
+                                            f"{places}.")
         self._lost_motion(edits)
         self._too_short(edits)
+        self._coverage(edits)
         self.report.lookalikes.sort(key=lambda x: (x.start_frame, x.end_frame))
-        order = {FAIL: 0, REVIEW: 1, NOTE: 2}
-        self.report.findings.sort(key=lambda f: (order[f.level], f.start_frame))
+        self.report.sort()
 
     def _shot(self, index: int, first: int, last: int, edits) -> None:
         if last - first < 4:
             return
         track, fps, s = self.track, self.fps, self.s
         v = ShotView(track, edits, first, last)
+        if last - first + 1 >= 8:  # fewer frames cannot hold a repeated flicker
+            self.saw_flicker[first + 1:last + 1] = ~v.lost
         busy = self._flicker(index, v, edits)
+        self.unsteady += busy
         self._holds(index, first, last, edits, busy)
         steps = [x for x in find_steps_inside(v, fps, s) if not any(a - 1 <= x.at <= b + 1 for a, b in busy)]
         for step in steps:
             self._step_inside(index, step)
-        self._drift(index, v, [x.at for x in steps])
+        self._drift(index, v, edits, [x.at for x in steps])
 
     # -- flicker ----------------------------------------------------------------------------------
 
@@ -183,6 +200,7 @@ class Judge:
                 listed.append((FAIL, x))
             elif x.even >= 0.85 and x.detail <= 0.6 and x.fixed >= 0.6 and self._followed(x):
                 listed.append((REVIEW, x))
+        self.restless += [(x.start, x.end) for _, x in listed]
         listed.sort(key=lambda r: (r[0] != FAIL, -r[1].size * len(r[1].tiles)))
         for level, x in listed[:MOST]:
             more = max(0, len(listed) - MOST)
@@ -234,26 +252,38 @@ class Judge:
             h = find_holds(self.track, a, b, self.fps)
             # Flicker that skips a frame looks like motion that stops. It is reported already.
             h.holds = [x for x in h.holds if not any(p < x.end and x.start < q for p, q in busy)]
+            # A light that flickers in one area also stands still for a frame when it turns round.
+            h.holds = [x for x in h.holds if x.extra >= self.s.hold_frames
+                       or not any(p < x.end and x.start < q for p, q in self.restless)]
             self._hold_stretch(index, a, b, h, a == first, b == last)
 
     def _hold_stretch(self, index, first, last, h: Holds, at_start: bool, at_end: bool) -> None:
         s = self.s
         if h.still:
+            self.saw_holds[first + 1:last + 1] = True
             self._seen("still", first, last, "Nothing moves in most of this shot, so repeated frames are not a fault.")
             return
         if h.unclear:
             self.report.not_measured.append(f"Held frames between {self.times[first]:.1f} and {self.times[last]:.1f} s, "
                                             "because the motion there is too slow to tell a repeated frame.")
             return
+        self.saw_holds[first + 1:last + 1] = True
+        if h.slow and last - first >= self.fps:
+            self.faint.append((first, last))
         if h.rhythm > 1 and h.steady >= 0.6:
             self._seen("cadence", first, last, self._rhythm_name(h.rhythm))
+        for x in (x for x in h.holds if x.reason == "ease"):
+            self._seen("still", x.start, x.end, "The motion slows to a rest here and speeds up again, as when a camera "
+                                                "turns round. Frozen frames would cut the motion off at full speed.")
+        h.holds = [x for x in h.holds if x.reason != "ease"]
         singles = [x for x in h.holds if x.reason != "edge" and x.extra < s.hold_frames]
         if len(singles) > MOST:
             # Too many to list one by one. The clip was probably converted between frame rates.
             a, b = singles[0], singles[-1]
             self._finding("hold", REVIEW, a.start, b.end, len(singles), s.hold_frames, "repeated frames",
-                          f"{len(singles)} single frames repeat inside motion, spread over this stretch. The clip was "
-                          "probably converted from another frame rate.", index, (a.start - 1, a.start, a.end, a.end + 1),
+                          f"{len(singles)} single frames repeat inside motion, spread over this stretch. This happens when "
+                          "a clip is converted to another frame rate, or when a slow move is rounded to whole pixels.",
+                          index, (a.start - 1, a.start, a.end, a.end + 1),
                           repeats=[x.end for x in singles])
         for x in h.holds:
             single = x.extra < s.hold_frames
@@ -274,10 +304,16 @@ class Judge:
             elif x.reason == "sweep":
                 level = REVIEW
                 text = f"The picture stands still between two movements: {count}. After a wipe this is normal."
+            elif x.reason == "half":
+                level = REVIEW
+                text = (f"The motion stops and goes on: {count}. It slows down before that, so this can be a rest that "
+                        "is meant.")
             else:
-                level = REVIEW if single or h.slow else FAIL
+                # Even strong compression does not make slow motion stand dead still and then jump ahead.
+                sure = not h.slow or (x.extra >= 4 and x.catch_up > 2.5)
+                level = FAIL if sure and not single else REVIEW
                 text = f"The motion stops and goes on: {count}."
-                if h.slow:
+                if not sure:
                     text += " In motion this slow, compression can do that too."
             self._finding("hold", level, x.start, x.end, x.extra, s.hold_frames, "repeated frames", text, index,
                           (x.start - 1, x.start, x.end, x.end + 1), reason=x.reason)
@@ -301,28 +337,93 @@ class Judge:
         self._finding("join", REVIEW, x.at - 1, x.at, x.amount, x.limit, BRIGHT, text, index,
                       (x.at - 2, x.at - 1, x.at, x.at + 1), what=x.what)
 
-    def _drift(self, index: int, v: ShotView, steps: list[int]) -> None:
-        found, measured = find_drift(self.track, v, self.fps, self.s, steps)
+    def _drift(self, index: int, v: ShotView, edits, steps: list[int]) -> None:
+        least = max(8, self.fps)  # change within one second is not slow
+        if v.last - v.first < least:
+            return
+        # Fades, marked parts and very fast motion break the curve, so drift is read from the longest
+        # stretch without them.
+        a, b = self._clear_stretch(v)
+        part = v if (a, b) == (v.first, v.last) else ShotView(self.track, edits, a, b) if b - a >= least else None
+        found, measured = [], False
+        if part is not None:
+            found, measured = find_drift(self.track, part, self.fps, self.s, [t for t in steps if a < t <= b])
         if not measured:
-            a, b = self.times[v.first], self.times[v.last]
             why = "parts of it are fades or marked" if v.blocked.mean() > 0.1 else "the picture moves too fast to follow"
-            self.report.not_measured.append(f"Slow drift between {a:.1f} and {b:.1f} s, because {why}.")
+            self._no_drift(v.first, v.last, why)
+        else:
+            for x, y in ((v.first, a), (b, v.last)):
+                if (~edits.blocked[x + 1:y + 1]).sum() >= 8:
+                    self._no_drift(x, y, "it was read from the longest stretch without fades, marks or very fast motion")
+        whole = part is v
+        over = "over the shot" if whole else "over this part of the shot"
         for d in found:
-            a, b = v.first, v.last
-            fail = self.s.max_drift is not None and d.what != "contrast"
             if d.what == "contrast":
                 unit = "% change of contrast"
-                text = f"The contrast slowly gets {d.toward} over the shot."
+                text = f"The contrast slowly gets {d.toward} {over}."
             elif d.what == "colour":
                 unit = BRIGHT
-                text = f"The colour slowly shifts toward {d.toward} over the shot."
+                text = f"The colour slowly shifts toward {d.toward} {over}."
             else:
                 unit = BRIGHT
-                text = f"The picture slowly gets {d.toward} over the shot."
-            if not fail:
+                text = f"The picture slowly gets {d.toward} {over}."
+            if not d.fail:
                 text += " This can be meant, for example a moving light."
-            self._finding("drift", FAIL if fail else REVIEW, a, b, abs(d.amount), d.limit, unit, text, index,
+            self._finding("drift", FAIL if d.fail else REVIEW, a, b, abs(d.amount), d.limit, unit, text, index,
                           (a, (2 * a + b) // 3, (a + 2 * b) // 3, b), what=d.what)
+
+    def _replays(self, edits) -> None:
+        # Frames also look alike when a light flickers back and forth.
+        off = edits.blocked.copy()
+        for e in edits.edits:
+            if e.kind == "cut":
+                off[e.start] = False  # a jump back can look like a cut
+        for a, b in self.unsteady + self.restless:
+            off[a:b + 1] = True
+        for t, k in find_replays(self.track, off, self.fps):
+            self.report.lookalikes = [x for x in self.report.lookalikes if (x.kind, x.start_frame) != ("cut", t)]
+            shot = next((x.index for x in self.report.shots if x.start_frame <= t <= x.end_frame), 0)
+            self._finding("join", REVIEW, t - 1, t, k, 0, "repeated frames",
+                          f"The picture jumps back here, and the last {k} frames play a second time. Two clips that "
+                          "overlap look like this when they are joined.", shot, (t - k, t - 1, t, t + k - 1),
+                          what="replay", first_time=t - k)
+
+    def _no_drift(self, a: int, b: int, why: str) -> None:
+        self.report.not_measured.append(f"Slow drift between {self.times[a]:.1f} and {self.times[b]:.1f} s, because {why}.")
+
+    @staticmethod
+    def _clear_stretch(v: ShotView) -> tuple[int, int]:
+        """First and last frame of the longest part without fades, marks or a run of lost motion."""
+        bad = v.blocked.copy()
+        run = 0
+        for t, lost in enumerate([*v.lost, False]):
+            run, ended = (run + 1, 0) if lost else (0, run)
+            if ended >= 3:  # one or two lost steps do not hide a slow change
+                bad[t - ended:t] = True
+        best = start = 0
+        longest = 0
+        for t, stop in enumerate([*bad, True]):
+            if stop:
+                if t - start > longest:
+                    best, longest = start, t - start
+                start = t + 1
+        return v.first + best, v.first + best + longest
+
+    def _coverage(self, edits) -> None:
+        """A clip that could hardly be measured must not look like a clean one."""
+        counts = ~self.marked
+        counts[[0, *(a for a, _ in edits.shots)]] = False  # nothing can be compared across a cut
+        if not counts.any():
+            return
+        shares = {name: 100 * float(done[counts].mean()) for name, done in
+                  (("flicker", self.saw_flicker), ("held frames", self.saw_holds))}
+        if min(shares.values()) >= self.s.covered:
+            return
+        checked = " ".join(f"Checked for {name}: {share:.0f} %." for name, share in shares.items())
+        self._finding("incomplete", REVIEW, 0, len(self.track) - 1, min(shares.values()), self.s.covered, "% of the clip",
+                      f"Too little of this clip could be measured to call it clean. {checked} The reasons are listed under "
+                      "what was not measured.", 0, (0, len(self.track) - 1),
+                      covered={k.replace(" ", "_"): round(v, 1) for k, v in shares.items()})
 
     def _clipping(self, edits) -> None:
         for i, (a, b) in enumerate(edits.shots):
@@ -349,8 +450,7 @@ class Judge:
         stretches = [(a, b) for a, b in stretches if lost[a:b + 1].sum() >= 3]
         if stretches:
             spans = [f"{self.times[a]:.1f} to {self.times[b]:.1f} s" for a, b in stretches]
-            text = ", ".join(spans[:4]) + (f" and {len(spans) - 4} more" if len(spans) > 4 else "")
-            self.report.not_measured.append(f"Flicker during very fast motion or change: {text}.")
+            self.report.not_measured.append(f"Flicker during very fast motion or change: {_some(spans, 4)}.")
 
 
     def _too_short(self, edits) -> None:

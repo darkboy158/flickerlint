@@ -60,7 +60,7 @@ def evidence_strips(report: Report, frames: dict[int, np.ndarray]) -> np.ndarray
         shown = sorted(list(dict.fromkeys([*(pair or ()), *proof]))[:3])
         canvas = np.full(size, 24, np.uint8)
         words = [(8, 8, int(min(22, size[1] / 64)), f"{n}. {out.LEVEL_NAMES.get(f.level, f.level)}: {out.KIND_NAMES.get(f.kind, f.kind)}, "
-                  f"{out.span(f.start_time, f.end_time)}. {out.measured_words(f)}")]
+                  f"{out.span(f.start_time, f.end_time)}. {out.measured_words(f)}".rstrip())]
         crop = out.crop_box(f.region, width, height)
 
         def view(i):

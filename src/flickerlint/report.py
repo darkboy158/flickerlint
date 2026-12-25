@@ -29,11 +29,11 @@ MEANING = {
 }
 KIND_NAMES = {
     "flicker": "Flicker", "hold": "Held frames", "drift": "Drift", "join": "Join",
-    "clipping": "Clipping", "banding": "Banding",
+    "clipping": "Clipping", "banding": "Banding", "incomplete": "Not fully checked",
 }
 LEVEL_NAMES = {FAIL: "Fail", REVIEW: "Review", NOTE: "Note"}
 LOOKALIKE_NAMES = {
-    "cut": "Cut", "fade": "Fade", "flash": "Flash", "cadence": "Frame rhythm", "still": "Still shot",
+    "cut": "Cut", "fade": "Fade", "flash": "Flash", "cadence": "Frame rhythm", "still": "Standing still",
     "marked": "Marked as intended",
 }
 NEVER_MEASURED = ("Never checked: hands, faces, identity, text in the picture, sound, uneven camera motion, and "
@@ -46,7 +46,8 @@ _LEVEL_ORDER = {FAIL: 0, REVIEW: 1, NOTE: 2}
 
 def display_name(source: str) -> str:
     """File name without its folder, so a shared report does not show private paths."""
-    parts = [re.split(r"[\\/]", p.rstrip("\\/"))[-1] for p in str(source).split(" + ")]
+    one_line = re.sub(r"[\t\r\n]+", " ", str(source))
+    parts = [re.split(r"[\\/]", p.rstrip("\\/"))[-1] for p in one_line.split(" + ")]
     return _clean(" + ".join(p for p in parts if p) or "frames")
 
 
@@ -93,7 +94,9 @@ def frame_span(start: int, end: int) -> str:
 
 
 def measured_words(f: Finding) -> str:
-    """The measured value against its limit, as a sentence."""
+    """The measured value against its limit, as a sentence. Empty when the message already says it all."""
+    if f.kind == "incomplete" or f.details.get("what") == "replay":
+        return ""
     text = f"Measured {quantity(f.measured, f.unit)}. "
     if not math.isfinite(float(f.limit)):
         return text + "No limit is set."
@@ -203,7 +206,7 @@ def render_text(report: Report, most: int = 20) -> str:
     for n, f in shown:
         lines.append(f"{n}. {LEVEL_NAMES.get(f.level, f.level).upper()} {KIND_NAMES.get(f.kind, f.kind).lower()}, "
                      f"{span(f.start_time, f.end_time)}, {frame_span(f.start_frame, f.end_frame)}")
-        lines.append(f"   {_clean(f.message)} {measured_words(f)}")
+        lines.append(f"   {_clean(f.message)} {measured_words(f)}".rstrip())
     if len(report.findings) > most:
         lines.append(f"   ... and {len(report.findings) - most} more.")
     if not report.findings:
@@ -324,7 +327,8 @@ def _plain(value: Any) -> Any:
 
 
 def to_json(report: Report) -> str:
-    return json.dumps(_plain(report.to_dict()), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    data = {**report.to_dict(), "source": display_name(report.source)}  # no private folders in a shared file
+    return json.dumps(_plain(data), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 def write_json(report: Report, path) -> None:
@@ -513,13 +517,15 @@ def _finding(n: int, f: Finding, frames: Mapping[int, np.ndarray], report: Repor
     where, pictures = _pictures(n, f, frames, report) if pictured else (
         "", f'<p class="quiet">Pictures are shown for the first {MAX_PICTURED} findings only.</p>')
     level = f.level if f.level in LEVEL_NAMES else NOTE
+    words = measured_words(f)
+    measure = f'<div class="measure">{_meter(f)}<p>{_e(words)}</p></div>' if words else ""
     return (f'<article id="finding-{n}" class="{level}" tabindex="-1" aria-labelledby="h-{n}">'
             f'<header><p class="level">{LEVEL_NAMES[level]}</p>'
             f'<h3 id="h-{n}"><span>{n}</span> {_e(KIND_NAMES.get(f.kind, f.kind))}</h3>'
             f'<p class="when"><b>{span(f.start_time, f.end_time)}</b><br>'
             f'{_e(frame_span(f.start_frame, f.end_frame).capitalize() + shots)}</p>{where}</header>'
             f'<div class="body"><p class="message">{_e(f.message)}</p>'
-            f'<div class="measure">{_meter(f)}<p>{_e(measured_words(f))}</p></div>{pictures}</div></article>')
+            f'{measure}{pictures}</div></article>')
 
 
 def _lookalikes(items: list[Lookalike]) -> str:

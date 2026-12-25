@@ -34,7 +34,9 @@ def check(path, settings: Settings | None = None) -> Report:
         raise ReadError(f"{Path(path).name} has no frame that could be decoded.")
     if len(track) == 1:
         raise ReadError(f"{Path(path).name} has only one frame, so there is nothing to compare.")
-    return _finish(track, str(path), source.width, source.height, source.fps, s, source.media, source.warnings, bands)
+    report = _finish(track, str(path), source.width, source.height, source.fps, s, source.media, source.warnings, bands)
+    _reading_problems(report, source, track, s)
+    return report
 
 
 def check_frames(frames: Iterable[np.ndarray], fps: float, settings: Settings | None = None,
@@ -79,6 +81,8 @@ def check_join(path_a, path_b, settings: Settings | None = None) -> Report:
     report = _seam(f"{path_a} + {path_b}", a, b, tail, head, count_a, s, loop=False)
     # Only the start of the second file was read, so the length comes from what is known.
     report.media["frames_a"] = count_a
+    if a.cut_short:
+        _cut_short(report, a, count_a - 1)
     if abs(a.fps - b.fps) > 0.02 * a.fps:
         report.not_measured.append(f"The frame rates differ: {a.fps:.3g} and {b.fps:.3g} fps. Speed was compared "
                                    "frame by frame, so a jump in motion may be reported or missed.")
@@ -109,6 +113,8 @@ def check_loop(path, settings: Settings | None = None) -> Report:
     k = min(SIDE, count // 2)
     report = _seam(str(path), source, source, tail[-k:], head[:k], count, s, loop=True)
     report.media["frames_a"] = count
+    if source.cut_short:
+        _cut_short(report, source, count - 1)
     return report
 
 
@@ -158,6 +164,32 @@ def _finish(track: Track, name: str, width: int, height: int, fps: float, s: Set
             + (f" The file has {depth} bits per colour." if depth else ""),
             shot=next((x.index for x in report.shots if x.start_frame <= at <= x.end_frame), 0), evidence_frames=[at]))
     return report
+
+
+def _cut_short(report: Report, source: Source, at: int) -> None:
+    promised, read, unit = source.promised
+    time = float(at / report.fps)
+    report.findings.append(Finding(
+        "incomplete", REVIEW, at, at, time, time, read, promised, unit,
+        source.cut_short + " The file is probably cut off, and nothing after that point was checked.",
+        shot=max((x.index for x in report.shots), default=0), evidence_frames=[at]))
+
+
+def _reading_problems(report: Report, source: Source, track: Track, s: Settings) -> None:
+    """Findings that come from the file itself, not from the pictures."""
+    if source.cut_short:
+        _cut_short(report, source, len(track) - 1)
+    for i, seconds in source.pauses:
+        a, b = float(track.times[i]), float(track.times[i + 1])
+        if any(x <= a and b <= y for x, y in s.ignore):
+            continue
+        report.findings.append(Finding(
+            "hold", REVIEW, i, i + 1, a, b, round(seconds, 2), 0.25, "seconds",
+            f"Frame {i} stays on screen for {seconds:.1f} s. The times stored in the file jump here, while its other "
+            f"frames are {1 / report.fps:.2f} s apart.",
+            shot=next((x.index for x in report.shots if x.start_frame <= i <= x.end_frame), 0),
+            evidence_frames=[i, i + 1], details={"reason": "time"}))
+    report.sort()
 
 
 def _ends(source: Source, s: Settings, last: bool, size: tuple | None = None,

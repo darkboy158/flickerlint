@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..cuts import Edits, lost_detail
-from ..measure import Track
+from ..measure import Track, in_parts
 from ..settings import Settings
 from .drift import _colour_name
 from .shot import ShotView
@@ -66,6 +66,45 @@ def find_steps_inside(v: ShotView, fps: float, s: Settings) -> list[Step]:
                 continue
             out.append(Step(what, v.first + t + 1, float(size[t]), limit, toward))
             break
+    return out
+
+
+def find_replays(track: Track, blocked: np.ndarray, fps: float) -> list[tuple[int, int]]:
+    """Places where the picture jumps back and the same frames play again: first frame, how many.
+
+    Only a visible jump back counts, of 3 frames up to one second. A replay in very slow motion, or one
+    that strong compression has changed, is not found.
+    """
+    n = len(track)
+    light = track.light(0, n).reshape(n, -1)
+    size = np.concatenate([[0], in_parts(n - 1, lambda r: np.abs(
+        light[r.start + 1:r.stop + 1] - light[r.start:r.stop]).mean(1))])
+    side = max(4, round(0.5 * fps))
+    longest = max(4, round(fps))
+
+    def apart(a: int, b: int) -> float:
+        return float(np.abs(light[a] - light[b]).mean())
+
+    out: list[tuple[int, int]] = []
+    t = 4
+    while t < n - 2:
+        usual = float(np.median(np.r_[size[max(1, t - side):t], size[t + 1:t + 1 + side]]))
+        best, found = 0.5, 0
+        if usual > 0.02 and size[t] > 1.6 * usual:
+            for k in range(3, min(t, longest) + 1):
+                m = min(k, 8, n - t)
+                if m < 3 or blocked[t - k + 1:t + m].any():
+                    continue
+                same = [apart(t + i, t - k + i) for i in range(m)]
+                # Every frame has to match its first showing far better than the frames beside that one.
+                beside = [min(apart(t + i, t - k + i + 1), apart(t + i, t - k + i - 1) if t - k + i else np.inf)
+                          for i in range(m - 1)]
+                worst = max(same) / max(float(np.median(beside)), 1e-6)
+                if max(same) < 0.6 * size[t] and worst < best:
+                    best, found = worst, k
+        if found:
+            out.append((t, found))
+        t += found or 1
     return out
 
 

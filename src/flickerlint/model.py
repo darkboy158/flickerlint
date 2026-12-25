@@ -10,7 +10,8 @@ REVIEW = "review"
 NOTE = "note"
 LEVELS = (FAIL, REVIEW, NOTE)
 
-KINDS = ("flicker", "hold", "drift", "join", "clipping", "banding")
+#: "incomplete" is about the check itself: the file ends early, or too little of it could be measured.
+KINDS = ("flicker", "hold", "drift", "join", "clipping", "banding", "incomplete")
 
 #: Things that look like faults to a simple checker and are reported as harmless.
 LOOKALIKES = ("cut", "fade", "flash", "cadence", "still", "marked")
@@ -87,6 +88,10 @@ class Report:
     def exit_code(self) -> int:
         """0 for pass, 1 for fail, 2 for review. Usage and read errors use 3."""
         return {"PASS": 0, "FAIL": 1, "REVIEW": 2}[self.verdict]
+
+    def sort(self) -> None:
+        """Findings by weight, then by place."""
+        self.findings.sort(key=lambda f: (LEVELS.index(f.level), f.start_frame))
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)

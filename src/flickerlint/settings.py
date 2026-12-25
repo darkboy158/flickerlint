@@ -14,7 +14,8 @@ from typing import Any
 class Settings:
     #: Time ranges in seconds that the user marked as intended, such as a strobe or a cut-out.
     ignore: list[tuple[float, float]] = field(default_factory=list)
-    #: Fail when drift passes this many percent. None keeps drift at review.
+    #: Fail when drift passes this many percent. None keeps drift at review. The limits below still say
+    #: from where drift is worth a look.
     max_drift: float | None = None
 
     #: Whole-frame flicker counts from this swing. People start to notice an even flicker of the
@@ -44,6 +45,10 @@ class Settings:
     join_brightness: float = 1.2
     #: The same for colour.
     join_colour: float = 0.8
+
+    #: A check has to cover at least this many percent of the clip. Below that, a clean result says too
+    #: little, and the clip is marked for review.
+    covered: float = 50.0
 
     #: Share of the picture that is fully white, in percent, before it is mentioned.
     clipped_area: float = 5.0

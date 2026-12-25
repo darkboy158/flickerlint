@@ -21,6 +21,7 @@ IMAGE_FPS = 24.0
 #: it read other files or web addresses. The name of a file does not matter, only what is inside.
 _VIDEO_FORMATS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,flv,asf,mxf,ogg,gif,apng,"
                   "ivf,obu,av1,h264,hevc,m4v,yuv4mpegpipe,dv,nut,rm,wtv,wav,mp3,flac,aac")
+_ONLY_VIDEO_FILES = {"format_whitelist": _VIDEO_FORMATS, "protocol_whitelist": "file"}
 _IMAGE_FORMATS = "png_pipe,jpeg_pipe,jpegls_pipe,tiff_pipe,bmp_pipe,webp_pipe,webp,image2,image2pipe,mjpeg"
 #: The first bytes of files that only point to other files.
 _POINTERS = (b"#extm3u", b"ffconcat", b"[playlist]", b"<mpd", b"<?xml", b"<smil", b"<asx", b"[reference]", b"v=0")
@@ -53,6 +54,12 @@ class Source:
     media: dict[str, Any] = field(default_factory=dict)
     #: Plain sentences about reading problems. Complete only after ``frames()`` ends.
     warnings: list[str] = field(default_factory=list)
+    #: One sentence if the file ends long before it says it does. Complete only after ``frames()`` ends.
+    cut_short: str = ""
+    #: What was promised and what could be read, with the unit, if the file is cut short.
+    promised: tuple[float, float, str] | None = None
+    #: Frame number and seconds of each frame that stays far longer than the others.
+    pauses: list[tuple[int, float]] = field(default_factory=list)
     #: Called with the number and the brightness plane of each full-size frame it returns True for.
     peek: "Peek | None" = None
 
@@ -126,6 +133,19 @@ def _describe(frame: av.VideoFrame, media: dict[str, Any]) -> str:
     return matrix
 
 
+def _has_alpha(frame: av.VideoFrame) -> bool:
+    return any(c.is_alpha for c in frame.format.components) if frame.format else False
+
+
+def _see_through(frame: av.VideoFrame) -> bool:
+    """True if some of the picture is really transparent. Many formats carry a solid alpha channel."""
+    small = frame.reformat(width=64, height=64, format="rgba", interpolation="AREA").to_ndarray()
+    return bool((small[..., 3] < 250).any())
+
+
+_TRANSPARENT = "Transparency. Parts of the picture are see-through, and the colours were checked as if they were solid."
+
+
 def _refuse_playlists(path: Path) -> None:
     """A clear sentence for the usual playlists. The list of formats above stops all others."""
     with open(path, "rb") as f:
@@ -139,8 +159,7 @@ class VideoFile(Source):
         super().__init__(name=str(path))
         try:
             _refuse_playlists(path)
-            self._box = av.open(str(path), container_options={"format_whitelist": _VIDEO_FORMATS,
-                                                              "protocol_whitelist": "file"})
+            self._box = av.open(str(path), container_options=_ONLY_VIDEO_FILES)
         except (FFmpegError, OSError, ValueError):
             raise ReadError(f"Could not open {path.name}: it is damaged, incomplete or not a video file.") from None
         streams = [s for s in self._box.streams.video if not _is_cover(s)]
@@ -167,11 +186,17 @@ class VideoFile(Source):
         first = None
         matrix = "ITU709"
         times: list[float] = []
+        clear = False
+        if s.metadata.get("alpha_mode") == "1":  # WebM keeps it apart, and FFmpeg reads the picture as solid
+            self.warnings.append("Transparency. The file has a transparency layer, which was not read.")
+        end = 0.0
         try:
             for packet in self._packets():
                 if packet is None:
                     damaged += 1
                     break
+                if packet.pts is not None:
+                    end = max(end, float((packet.pts + (packet.duration or 0)) * packet.time_base))
                 try:
                     decoded = packet.decode()
                 except (FFmpegError, OSError):
@@ -193,16 +218,23 @@ class VideoFile(Source):
                     times.append(t)
                     if getattr(f, "is_corrupt", False):
                         damaged += 1
+                    clear = clear or (_has_alpha(f) and _see_through(f))
                     if self.peek:
                         self.peek.offer(f, t)
                     yield Frame(index, t, bool(f.key_frame), _upright(shrink(f, *size, matrix), f))
                     index += 1
+            self._timing(times)
+            if times:
+                # MKV and WebM count their length from zero, also when the picture starts later.
+                start = 0.0 if self._box.format.name.startswith("matroska") else first or 0.0
+                self._promise(index, max(end, (first or 0.0) + times[-1] + 1 / (self.fps or 24)) - start)
         finally:
             self._box.close()
+        if clear:
+            self.warnings.append(_TRANSPARENT)
         if damaged:
             self.warnings.append("Part of the file is damaged and could not be decoded properly. "
                                  "Results near the damage are not reliable.")
-        self._timing(times)
 
     def _packets(self):
         """Packets of the video track. Yields None once if the container breaks off."""
@@ -216,6 +248,43 @@ class VideoFile(Source):
                 yield None
                 return
 
+    def _promise(self, frames: int, seconds: float) -> None:
+        """Compares what was read with what the file says about itself."""
+        # Only these formats write their length into the file. For others FFmpeg guesses it.
+        if not self._box.format.name.startswith(("mov", "matroska", "avi")):
+            return
+        s = self._stream
+        length = float(s.duration * s.time_base) if s.duration else _tagged(s.metadata.get("DURATION", ""))
+        if not length and self._box.duration:
+            length = self._box.duration / 1e6
+            if len(self._box.streams) > 1 and self._others_reach(length):
+                return  # the sound is longer than the picture, and that is all
+        # Rounded times make a healthy file look a frame or two shorter.
+        short = length - seconds
+        if short <= max(2.5 / (self.fps or 24), 0.03 * length):
+            return
+        promised = int(s.frames or 0)
+        # A file that was trimmed without encoding it again holds more frames than it plays.
+        if promised > frames and abs(promised - length * (self.fps or 24)) < 0.05 * promised + 2:
+            self.promised = (promised, frames, "frames")
+            self.cut_short = f"The file promises {promised} frames, but only {frames} could be read."
+        else:
+            self.promised = (round(length, 2), round(seconds, 2), "seconds")
+            self.cut_short = f"The file promises {length:.1f} s of video, but only {seconds:.1f} s could be read."
+
+    def _others_reach(self, length: float) -> bool:
+        """True if any other track goes on to the promised end."""
+        try:
+            with av.open(self.name, container_options=_ONLY_VIDEO_FILES) as box:
+                rest = [t for t in box.streams if t.index != self._stream.index]
+                for packet in box.demux(rest):
+                    if packet.pts is not None and float((packet.pts + (packet.duration or 0)) * packet.time_base) \
+                            > 0.97 * length - 0.1:
+                        return True
+        except (FFmpegError, OSError, ValueError):
+            pass
+        return False
+
     def _timing(self, times: list[float]) -> None:
         if len(times) < 3:
             return
@@ -224,10 +293,26 @@ class VideoFile(Source):
         if typical <= 0:
             return
         # Stamps are rounded to the file's own clock, so only gaps off by more than a third count.
-        uneven = float(np.mean(np.abs(gaps - typical) > typical / 3))
-        self.media["variable_frame_rate"] = uneven > 0.02
-        if not self.fps or uneven > 0.02:
-            self.fps = (len(times) - 1) / (times[-1] - times[0])
+        close = np.abs(gaps - typical) <= typical / 3
+        # One long pause does not make the frame rate variable, and must not slow down the average.
+        long = gaps > max(0.25, 4 * typical)
+        uneven = float(np.mean(~close & ~long))
+        self.media["variable_frame_rate"] = bool(uneven > 0.02 or long.sum() > max(3, 0.02 * len(gaps)))
+        rate = 1 / float(gaps[close].mean())
+        if not self.fps or abs(self.fps - rate) > 0.02 * rate:
+            self.fps = rate
+        # With many of them, the file simply shows still pictures longer, as screen recordings do.
+        if long.sum() <= 3:
+            self.pauses = [(int(i), float(gaps[i])) for i in np.nonzero(long)[0]]
+
+
+def _tagged(text: str) -> float:
+    """Seconds from a time such as 00:01:02.500000000."""
+    try:
+        h, m, sec = text.split(":")
+        return 3600 * int(h) + 60 * int(m) + float(sec)
+    except ValueError:
+        return 0.0
 
 
 def _is_cover(stream) -> bool:
@@ -256,14 +341,18 @@ class ImageFolder(Source):
 
     def frames(self, long_side: int) -> Iterator[Frame]:
         size = small_size(self.width, self.height, long_side)
+        clear = False
         for i, file in enumerate(self._files):
             f = _open_image(file)
+            clear = clear or (_has_alpha(f) and _see_through(f))
             if (f.width, f.height) != (self.width, self.height):
                 raise ReadError(f"{file.name} is {f.width}x{f.height}, but the sequence started at "
                                 f"{self.width}x{self.height}.")
             if self.peek:
                 self.peek.offer(f, i / self.fps)
             yield Frame(i, i / self.fps, False, shrink(f, *size, _matrix(f)[0]))
+        if clear:
+            self.warnings.append(_TRANSPARENT)
 
 
 def _split(name: str) -> tuple[str, str]:

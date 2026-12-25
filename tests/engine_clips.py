@@ -55,9 +55,12 @@ def flicker(n: int, start: int, end: int, size: float, sign: int = 1) -> list[fl
     return [sign * size / 2 * (1 if i % 2 else -1) if start <= i <= end else 0.0 for i in range(n)]
 
 
-def write_video(path, frames, fps=24, times=None, quality=12, audio=False):
-    """Writes H.264, or only a second of sound when ``audio`` is set."""
-    with av.open(str(path), "w") as box:
+def write_video(path, frames, fps=24, times=None, quality=12, audio=False, sound=0.0, index_first=False, starts=0.0):
+    """Writes H.264, or only a second of sound when ``audio`` is set. ``sound`` adds that many seconds of it.
+
+    With ``index_first``, a cut-off copy of an MP4 file can still be opened. ``starts`` delays the picture.
+    """
+    with av.open(str(path), "w", options={"movflags": "faststart"} if index_first else {}) as box:
         if audio:
             s = box.add_stream("aac", rate=44100, layout="mono")
             for k in range(20):
@@ -70,22 +73,30 @@ def write_video(path, frames, fps=24, times=None, quality=12, audio=False):
         s.codec_context.width, s.codec_context.height = frames.shape[2], frames.shape[1]
         s.codec_context.pix_fmt = "yuv420p"
         s.codec_context.time_base = Fraction(1, 1000) if times is not None else Fraction(1, fps)
+        tone = box.add_stream("pcm_s16le", rate=8000, layout="mono") if sound else None
         for i, f in enumerate(frames):
             v = av.VideoFrame.from_ndarray(np.ascontiguousarray(f), format="rgb24")
-            v.pts = round(times[i] * 1000) if times is not None else i
+            v.pts = round(times[i] * 1000) if times is not None else i + round(starts * fps)
             v.time_base = s.codec_context.time_base
             box.mux(s.encode(v))
         box.mux(s.encode(None))
+        for k in range(int(sound * 10)):
+            a = av.AudioFrame.from_ndarray(np.zeros((1, 800), np.int16), format="s16", layout="mono")
+            a.sample_rate, a.pts = 8000, k * 800
+            box.mux(tone.encode(a))
+        if tone:
+            box.mux(tone.encode(None))
     return str(path)
 
 
 def write_images(folder, frames, start=1001):
+    """Numbered PNG files. Frames with four channels keep their transparency."""
     folder.mkdir()
     for i, f in enumerate(frames):
         with av.open(str(folder / f"shot.{start + i}.png"), "w", format="image2") as box:
             s = box.add_stream("png", rate=1)
             s.codec_context.width, s.codec_context.height = f.shape[1], f.shape[0]
-            s.codec_context.pix_fmt = "rgb24"
-            box.mux(s.encode(av.VideoFrame.from_ndarray(np.ascontiguousarray(f), format="rgb24")))
+            s.codec_context.pix_fmt = "rgba" if f.shape[2] == 4 else "rgb24"
+            box.mux(s.encode(av.VideoFrame.from_ndarray(np.ascontiguousarray(f), format=s.codec_context.pix_fmt)))
             box.mux(s.encode(None))
     return folder

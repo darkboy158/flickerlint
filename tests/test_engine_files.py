@@ -5,7 +5,7 @@ import re
 import numpy as np
 import pytest
 
-from flickerlint import ReadError, check, check_join, check_loop, read_frames
+from flickerlint import ReadError, Settings, check, check_join, check_loop, read_frames
 from tests.engine_clips import as_frames, flicker, lit, pan, write_images, write_video
 
 
@@ -148,3 +148,62 @@ def test_the_format_list_alone_stops_playlists(tmp_path, shot, monkeypatch):
     with pytest.raises(ReadError):
         check(tmp_path / "list.mp4")
     assert check(segment).frames == 12  # the part itself is an ordinary video
+
+
+def cut_off(path, share):
+    data = open(path, "rb").read()
+    short = str(path).replace("whole", "short")
+    with open(short, "wb") as f:
+        f.write(data[:int(len(data) * share)])
+    return short
+
+
+@pytest.mark.parametrize("name", ["whole.mp4", "whole.mkv", "whole.avi"])
+def test_a_cut_off_file_does_not_pass(tmp_path, shot, name):
+    path = video(tmp_path, name, shot[:72], quality=20, index_first=name.endswith("mp4"))
+    assert check(path).verdict == "PASS"
+    r = check(cut_off(path, 0.8))  # the first frame alone is a large part of it
+    assert r.verdict == "REVIEW" and r.frames < 60
+    f = next(f for f in r.findings if f.kind == "incomplete" and "The file promises" in f.message)
+    assert "could be read" in f.message and f.end_frame == r.frames - 1
+    if name.endswith("mp4"):
+        assert f"promises 72 frames, but only {r.frames} could be read" in f.message
+
+
+def test_a_cut_off_file_is_named_in_joins_and_loops(tmp_path, shot):
+    path = video(tmp_path, "whole.mp4", shot[:72], quality=20, index_first=True)
+    short = cut_off(path, 0.8)
+    assert "incomplete" in {f.kind for f in check_loop(short).findings}
+    assert "incomplete" in {f.kind for f in check_join(short, path).findings}
+    assert "incomplete" not in {f.kind for f in check_join(path, path).findings}
+
+
+@pytest.mark.parametrize("name", ["whole.mkv", "whole.mov"])
+def test_sound_that_goes_on_after_the_picture_is_no_cut_off_file(tmp_path, shot, name):
+    assert check(video(tmp_path, name, shot[:48], sound=5)).verdict == "PASS"
+    # The same for a picture that starts later than the sound.
+    assert check(video(tmp_path, "late_" + name, shot[:48], sound=5, starts=1.5)).verdict == "PASS"
+
+
+@pytest.mark.parametrize("n, fps", [(2, 24), (9, 24), (50, 30), (37, 12)])
+def test_short_whole_files_promise_what_they_hold(tmp_path, shot, n, fps):
+    for name in ("whole.mp4", "whole.mkv"):
+        assert not any("promises" in f.message for f in check(video(tmp_path, name, shot[:n], fps=fps)).findings)
+
+
+def test_one_long_gap_in_the_times_is_reported(tmp_path, shot):
+    times = [i / 24 + (2 if i > 30 else 0) for i in range(72)]
+    r = check(video(tmp_path, "gap.mp4", shot[:72], times=times))
+    assert r.fps == pytest.approx(24, abs=0.2) and not r.media["variable_frame_rate"]
+    assert [(f.level, f.kind, f.start_frame, f.end_frame) for f in r.findings] == [("review", "hold", 30, 31)]
+    assert "stays on screen for 2.0 s" in r.findings[0].message
+    marked = check(video(tmp_path, "gap.mp4", shot[:72], times=times), Settings(ignore=((1.0, 4.0),)))
+    assert marked.verdict == "PASS"
+
+
+def test_transparency_is_mentioned_only_where_there_is_some(tmp_path, shot):
+    solid = np.concatenate([as_frames(shot[:12]), np.full((*shot[:12].shape[:3], 1), 255, np.uint8)], axis=3)
+    half = solid.copy()
+    half[:, :, 160:, 3] = 90
+    assert not any("Transparency" in x for x in check(write_images(tmp_path / "solid", solid)).not_measured)
+    assert any("Transparency" in x for x in check(write_images(tmp_path / "half", half)).not_measured)

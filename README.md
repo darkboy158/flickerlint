@@ -135,6 +135,14 @@ Run it yourself with `python -m bench.run --set holdout`.
 - Frames that play twice inside one file: it found 20 of 50 in our own test, and those get a REVIEW
 - A cut-off `.ts`, `.avi` or raw stream. It may only say that the file is damaged, and an `.mp4` that lost its last few frames may get no note at all. Damage in the middle of a file is only listed under "Not measured"
 
+### What it can mark by mistake
+
+- A camera that swings back and forth along one line, as some hand-held shots do. The picture stands still for a moment at each turn, which looks like a freeze. On 80 such clips drawn by code, 30 got a wrong FAIL
+- A camera that slows down, rests and goes on: a wrong FAIL on 11 of 80 drawn clips. A camera that turns round quickly: 8 of 80
+- Lightning, camera flashes and water. They usually get a REVIEW
+
+The same drawn test had 120 freezes of 3 to 7 frames, at random speeds and compression. It found 113: 99 as a FAIL and 14 as a REVIEW. So for a shaky or stop-and-go shot, look at the frames before you believe a FAIL.
+
 ### Speed
 
 On a 12-core desktop processor (Ryzen 9 5900X), 30 seconds of 1080p, 24 fps film took between 14 and 44 seconds, depending on what else the computer was doing. A 10-minute file needed about 1 GB of memory. 4K was not tested.

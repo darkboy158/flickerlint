@@ -134,7 +134,14 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
         hold.before, hold.after = float(np.median(moves_a)), float(np.median(moves_b))
         # A long stop that has slow steps at its ends may be a rest, so it can only be a review.
         one_sided = inside > 0.35 * min(hold.before, hold.after)
-        if one_sided and not long_stop:
+        # Full speed right up to the pause and right after it: then nothing came to a rest.
+        cut_off = _cut_off(pace, out.repeated, a, b, rows_a, rows_b)
+        if cut_off:
+            one_sided = False
+        # The same with a frame or two on both sides that only finish the picture. A quick turn of the
+        # camera can look like that too, so it is only worth a look.
+        maybe = not cut_off and _between_moves(pace, out.repeated, a, b, rows_a, rows_b)
+        if one_sided and not long_stop and not maybe:
             continue
         # Where the light changes more than the picture moves, a pulse that turns round looks like a stop.
         # Then the motion alone has to stand still.
@@ -145,11 +152,13 @@ def find_holds(track: Track, first: int, last: int, fps: float) -> Holds:
         # moment. A freeze cuts off motion that was not about to stop.
         into = _eases(pace[rows_a][~out.repeated[rows_a]], pace[a:b], fps)
         away = _eases(pace[rows_b][~out.repeated[rows_b]][::-1], pace[a:b][::-1], fps)
+        if cut_off:
+            into = away = 0
         # A long stop that cuts off the motion on one side stays worth a look.
-        if into + away < 4 and (_dies_down(moves_a) or _dies_down(moves_b[::-1])):
+        if not cut_off and into + away < 4 and (_dies_down(moves_a) or _dies_down(moves_b[::-1])):
             speeds = [pace[rows][~out.repeated[rows]] for rows in (rows_a, rows_b)]
             dead = [ease == 0 and v[k] > 0.8 * np.median(v) for ease, v, k in ((into, speeds[0], -1), (away, speeds[1], 0))]
-            one_sided = long_stop and any(dead)
+            one_sided = maybe or long_stop and any(dead)
             if not one_sided:
                 continue
         # Graphics often animate one part, rest, then animate another. A frozen shot goes on where
@@ -338,6 +347,59 @@ def _eases(outside: np.ndarray, inside: np.ndarray, fps: float) -> int:
     ahead = np.mean(near) - slope * (len(near) + 1) / 2
     missing = (ahead - then) / np.mean(near)
     return 2 if missing <= 0.35 else 1 if missing <= 0.65 else 0
+
+
+def _cut_off(pace: np.ndarray, repeated: np.ndarray, a: int, b: int, before: slice, after: slice) -> bool:
+    """True if the picture stands dead still between two moves that both run at full speed.
+
+    Compression may finish a frozen picture over one or two more frames. Those steps are smaller than the
+    move, so they look as if it was slowing down. A camera that comes to rest needs longer than that.
+    """
+    moves_a, moves_b = pace[before][~repeated[before]], pace[after][~repeated[after]]
+    if len(moves_a) < 5 or len(moves_b) < 3:
+        return False
+    # The move as it was before those steps, near the pause.
+    usual = float(np.median(moves_a[:-2][-5:]))
+    still = 0.08 * min(usual, float(np.median(moves_b)))
+    core = a
+    while core < b and pace[core] > still:
+        core += 1
+    if b - core < 3 or pace[core:b].max() > still:
+        return False
+    # Steps back from the still part: up to two that only finish the picture, then the move itself.
+    t = core - 1
+    while t >= before.start and core - 1 - t < 2 and pace[t] < 0.6 * usual:
+        t -= 1
+    return bool(t >= before.start and pace[t] >= 0.6 * usual and pace[b] > 0.8 * np.median(moves_b))
+
+
+def _between_moves(pace: np.ndarray, repeated: np.ndarray, a: int, b: int, before: slice, after: slice) -> bool:
+    """True if the picture stands dead still between two moves at full speed, give or take two frames.
+
+    Strong compression spreads the last step before a freeze, and the first one after it, over one or two
+    more frames.
+    """
+    moves_a, moves_b = pace[before][~repeated[before]], pace[after][~repeated[after]]
+    if len(moves_a) < 5 or len(moves_b) < 5:
+        return False
+    # The speed of both moves without those steps, near the pause.
+    fast_a, fast_b = float(np.median(moves_a[:-2][-5:])), float(np.median(moves_b[2:][:5]))
+    still = 0.08 * min(fast_a, fast_b)
+    core = a
+    while core < b and pace[core] > still:
+        core += 1
+    end = core
+    while end < b and pace[end] <= still:
+        end += 1
+    if end - core < 2:
+        return False
+    t = core - 1
+    while t >= before.start and core - 1 - t < 2 and pace[t] < 0.6 * fast_a:
+        t -= 1
+    u = end
+    while u < after.stop and u - end < 2 and pace[u] < 0.6 * fast_b:
+        u += 1
+    return bool(t >= before.start and u < after.stop and pace[t] >= 0.6 * fast_a and pace[u] >= 0.6 * fast_b)
 
 
 def _same_place(track: Track, first: int, before: slice, after: slice, repeated: np.ndarray) -> float:

@@ -513,6 +513,24 @@ def test_a_freeze_while_the_move_slows_down_is_not_excused(tmp_path, compressed)
     assert one_failed_hold(r, 36, 41)
 
 
+@pytest.mark.parametrize("quality", [18, 21, 24, 25, 27, 29, 31])
+def test_a_freeze_is_found_at_any_usual_compression(tmp_path, quality):
+    # The encoder finishes the frozen picture over one or two more frames. That looks like slowing down.
+    speed = np.concatenate([np.full(24, 4.0), np.linspace(4, 0.1, 25), np.full(20, 0.1)])
+    where = frozen(np.cumsum(speed), 36, 5)
+    r = check(write_video(tmp_path / "clip.mp4", as_frames(moved(where)), fps=24, quality=quality))
+    assert one_failed_hold(r, 36, 41)
+
+
+@pytest.mark.parametrize("fps, length, quality, speed, start", [(16, 5, 30, 2.4, 30), (16, 7, 27, 2.4, 30), (16, 7, 30, 4.2, 32), (24, 5, 27, 4.2, 32), (24, 7, 27, 4.2, 32)])
+def test_a_compressed_freeze_in_a_slowing_move_is_at_least_a_review(tmp_path, fps, length, quality, speed, start):
+    # Compression spreads the jump over two frames, so neither end of the freeze looks sharp.
+    steps = np.concatenate([np.full(24, speed), np.linspace(speed, 0.1, 24), np.full(14, 0.1)])
+    where = frozen(np.cumsum(steps), start, length)
+    found = holds_of(check(write_video(tmp_path / "clip.mp4", as_frames(moved(where)), fps=fps, quality=quality)))
+    assert any(level in ("fail", "review") and a <= start + 2 and b >= start + length - 2 for level, a, b in found)
+
+
 def test_a_freeze_after_an_eased_stop_is_a_review():
     # The camera comes to rest by itself, but then leaves at full speed.
     where = eased(3.4, 0.25, fps=24)

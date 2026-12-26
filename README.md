@@ -137,8 +137,8 @@ Run it yourself with `python -m bench.run --set holdout`.
 
 ### What it can mark by mistake
 
-- A camera that swings back and forth along one line, as some hand-held shots do. The picture stands still for a moment at each turn, which looks like a freeze. On 80 such clips drawn by code, 30 got a wrong FAIL
-- A camera that slows down, rests and goes on: a wrong FAIL on 11 of 80 drawn clips. A camera that turns round quickly: 8 of 80
+- A camera that swings back and forth along one line, as some hand-held shots do. The picture stands still for a moment at each turn, which looks like a freeze. On 80 such clips drawn by code, 30 got a wrong FAIL and 14 a REVIEW
+- A camera that slows down, rests and goes on: a wrong FAIL on 11 of 80 drawn clips, and a REVIEW on 18. A camera that turns round quickly: 8 and 9 of 80
 - Lightning, camera flashes and water. They usually get a REVIEW
 
 The same drawn test had 120 freezes of 3 to 7 frames, at random speeds and compression. It found 113: 99 as a FAIL and 14 as a REVIEW. So for a shaky or stop-and-go shot, look at the frames before you believe a FAIL.

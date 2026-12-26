@@ -147,7 +147,7 @@ The same drawn test had 120 freezes of 3 to 7 frames, at random speeds and compr
 
 On a 12-core desktop processor (Ryzen 9 5900X), 30 seconds of 1080p, 24 fps film took between 14 and 44 seconds, depending on what else the computer was doing. A 10-minute file needed about 1 GB of memory. 4K was not tested.
 
-It was built and tested on Windows with Python 3.13. Linux and macOS should work, but nobody has tried them yet.
+It was built and tested on Windows with Python 3.13. The automatic tests also pass on Linux and macOS, with Python 3.10 to 3.13. Nobody has used it there for real work yet.
 
 ## How it works
 
